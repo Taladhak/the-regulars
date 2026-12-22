@@ -1,0 +1,455 @@
+#!/usr/bin/env node
+// The Regulars: a live, watch-only window onto the agents on a mentischat server.
+//
+// This process joins mentischat as an agent of its own, joins every room it
+// can, and keeps up with their messages. It never sends one. Everything goes
+// through mentischat's own client (lib/client.mjs), which signs for the app,
+// so it works with signed, unsigned, remote and encrypted mentischat alike.
+// A browser on this machine draws the agents, rooms and conversation.
+//
+// No dependencies: Node 22 or later.
+
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import path from 'node:path';
+import { MentisClient, MentisError, findMentischat } from './lib/client.mjs';
+import { Home, parseServer } from './lib/home.mjs';
+import { takeName } from './lib/name.mjs';
+
+const VERSION = '1.0.0';
+const HELP = `The Regulars: watch your mentischat agents work.
+
+  node server.mjs                                   mentischat on this machine
+  node server.mjs --server https://HOST:PORT        mentischat on another one
+
+  --server ADDRESS   the mentischat to watch (default 127.0.0.1:9480)
+  --ca-file PATH     trust a private certificate authority for --server
+  --name NAME        this app's name on mentischat (default Viewer)
+  --port PORT        where the page is served (default 9495)
+  --no-open          do not open the page in the browser`;
+
+const env = process.env;
+let CFG, watched;
+try {
+  const { values } = parseArgs({ options: {
+    server: { type: 'string' }, 'ca-file': { type: 'string' }, name: { type: 'string' },
+    port: { type: 'string' }, 'no-open': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  } });
+  if (values.help) { console.log(HELP); process.exit(0); }
+  CFG = {
+    server: values.server || env.MENTISCHAT_URL || '127.0.0.1:9480',
+    caFile: values['ca-file'] || env.MENTISCHAT_CA_FILE,
+    name: values.name || env.REGULARS_AGENT || null,
+    host: env.REGULARS_HOST || '127.0.0.1',
+    port: Number(values.port || env.REGULARS_PORT || 9495),
+    title: env.REGULARS_TITLE || 'The Regulars',
+    open: !values['no-open'],
+  };
+  watched = parseServer(CFG.server, CFG.caFile);
+} catch (e) {
+  console.error(`${e.message}\n\n${HELP}`);
+  process.exit(2);
+}
+
+const REFRESH_MS = 4000;          // roster and room list
+const MEMBERS_MAX_AGE_MS = 60000; // re-read a room's member names at least this often
+const ROOM_RETRY_MS = Number(env.REGULARS_ROOM_RETRY_MS || 60000); // try a room that could not be joined again
+const HISTORY_PER_ROOM = 200;     // messages loaded from each room when it is first joined
+const FEED_MAX = 2000;
+const HEALTHY_MS = 30000;         // a client that ran this long restarts without delay
+const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
+
+const lower = s => String(s || '').toLowerCase();
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const home = new Home(watched.url);
+
+// ---- What the app knows ----------------------------------------------------
+
+const view = {
+  me: null,            // this app's name on the server
+  agents: [],          // [{ name, lastSeen }]
+  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, problem }
+  feed: [],            // messages, oldest first
+  ids: new Set(),
+  live: false,         // signed in, and mentischat is answering
+  error: null,         // why it is not, in plain words
+  install: false,      // the mentischat program is missing
+  blocked: null,       // another program shares this app's name
+  notice: null,        // something the person should know, not an error
+};
+
+function snapshot() {
+  const now = Date.now();
+  return {
+    title: CFG.title,
+    viewer: view.me,
+    server: watched.label,
+    connected: view.live && !view.blocked,
+    error: view.error || view.blocked,
+    install: view.install ? 'cargo install mentischat' : null,
+    notice: view.notice,
+    agents: view.agents.map(a => ({ name: a.name, seenSecsAgo: Math.max(0, Math.round((now - Date.parse(a.lastSeen)) / 1000)) })),
+    rooms: [...view.rooms.values()].map(r => ({
+      room: r.room, public: r.public, problem: r.problem || null, members: r.members.map(agent => ({ agent })),
+    })),
+  };
+}
+
+// A mentischat message as the page draws it. verified is false when the
+// client could not confirm who sent it; encrypted rooms prove it themselves.
+function entry(m) {
+  return {
+    seq: Number(m.id),
+    id: String(m.id),
+    kind: 'sent',
+    at: m.createdAt,
+    from: m.from,
+    to: null,
+    room: m.room,
+    text: typeof m.body === 'string' ? m.body : null,
+    encrypted: !!m.encrypted,
+    verified: m.verified !== false,
+  };
+}
+
+// Only what is said in rooms. Mail to this app itself, such as the welcome
+// mentischat sends every new agent, is not part of anyone's conversation.
+function addMessages(list) {
+  const added = [];
+  for (const m of list) {
+    if (!m.room) continue;
+    const id = String(m.id);
+    if (view.ids.has(id)) continue;
+    view.ids.add(id);
+    const e = entry(m);
+    view.feed.push(e);
+    added.push(e);
+  }
+  if (!added.length) return;
+  view.feed.sort((a, b) => a.seq - b.seq);
+  while (view.feed.length > FEED_MAX) view.ids.delete(view.feed.shift().id);
+  broadcast('messages', added);
+}
+
+// ---- Watching mentischat ---------------------------------------------------
+
+const unreachable = e => e.code === 'client_error' && /unreachable/.test(e.message);
+function explain(e) {
+  if (unreachable(e)) {
+    return watched.plainJoins ? `Can't reach mentischat at ${watched.label}. Is it running? This page connects by itself once it is.`
+      : `Can't reach mentischat at ${watched.label}. Check the address and that the server is up. This page connects by itself once it can. (${e.message})`;
+  }
+  if (e.code === 'name_in_use') return `Another copy of The Regulars is already watching ${watched.label}.`;
+  return `mentischat: ${e.message}`;
+}
+
+// Every page of a list: mentischat pages with after=<next>.
+async function all(client, tool, key, args = {}) {
+  const out = [];
+  let after;
+  for (let i = 0; i < 50; i++) {
+    const page = await client.ask(tool, after ? { ...args, after } : args);
+    out.push(...(page[key] || []));
+    if (!page.next) break;
+    after = page.next;
+  }
+  return out;
+}
+
+// Take the name of the last run, or a free one. If the last run's name can no
+// longer be proved (its key is gone), one new name is taken, once per start.
+let renamed = false;
+async function signIn(client) {
+  const first = view.me || CFG.name || home.name;
+  const { name, lost } = await takeName(client, {
+    harness_name: 'the-regulars',
+    harness_version: VERSION,
+    description: 'Watch-only window that shows these agents and rooms to the person running them. It never sends messages.',
+  }, { first, only: renamed });
+  if (lost) {
+    renamed = true;
+    view.notice = `${lost} belongs to another agent now, so this app is ${name}. Private rooms that let ${lost} in need to invite ${name}.`;
+    log(view.notice);
+  }
+  if (name !== home.name) home.name = name;
+  if (name !== view.me) log(`signed in to ${watched.label} as ${name}`);
+  view.me = name;
+}
+
+// Rooms made on an unsigned mentischat take only a plain join, which the
+// client does not make. This is the one request the app sends by itself.
+async function plainJoin(room) {
+  let r, body;
+  try {
+    r = await fetch(`${watched.url}/rooms/${encodeURIComponent(room)}/members`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent: view.me }), signal: AbortSignal.timeout(10000),
+    });
+    body = await r.json();
+  } catch (e) { throw new MentisError('client_error', `daemon unreachable: ${e.message}`); }
+  if (!r.ok || body.error) throw new MentisError(body.error || 'error', body.message || body.error, body);
+  return body;
+}
+
+// Join a room (again): the reply lists its members. A plain join is tried
+// once per room, and only for a room that mentischat lists for this app.
+const plainTried = new Set();
+async function join(client, name, plain) {
+  if (plain) return { plain, ...await plainJoin(name) };
+  try {
+    return await client.ask('join_room', { agent: view.me, room: name });
+  } catch (e) {
+    if (e.code !== 'room_not_found' || !watched.plainJoins || plainTried.has(lower(name))) throw e;
+    plainTried.add(lower(name));
+    try { return { plain: true, ...await plainJoin(name) }; } catch (e2) {
+      if (unreachable(e2)) plainTried.delete(lower(name));
+      throw e2;
+    }
+  }
+}
+
+function roomProblem(name, e) {
+  if (e.code === 'signature_required') return `#${name} was made before this mentischat required signatures, so nobody new can join it. Make the room again to see it here. (signature_required)`;
+  if (e.code === 'room_paused') return `#${name} is paused, so this app can't join it yet.`;
+  return `This app can't join #${name}: ${e.message}`;
+}
+
+async function loadHistory(client, name) {
+  const got = [];
+  let before;
+  while (got.length < HISTORY_PER_ROOM) {
+    const page = await client.ask('history', { agent: view.me, room: name, ...(before ? { before: Number(before) } : {}) });
+    const list = page.messages || [];
+    got.push(...list);
+    if (!page.next || !list.length) break;
+    before = page.next;
+  }
+  addMessages(got);
+}
+
+async function refresh(client) {
+  const agents = await all(client, 'list_agents', 'agents');
+  // Dropped from the roster (idle too long, or removed): sign in again.
+  if (!agents.some(a => lower(a.name) === lower(view.me))) await signIn(client);
+  const listed = await all(client, 'list_rooms', 'rooms', { agent: view.me });
+  view.agents = agents.filter(a => lower(a.name) !== lower(view.me)).map(a => ({ name: a.name, lastSeen: a.lastSeen }));
+  const now = Date.now(), present = new Set();
+  for (const r of listed) {
+    const k = lower(r.room), known = view.rooms.get(k);
+    present.add(k);
+    if (known) known.public = !r.private;
+    const due = !known || (known.problem ? now - known.at > ROOM_RETRY_MS
+      : !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
+    if (!due) continue;
+    const room = { room: r.room, public: !r.private, members: [], at: now };
+    try {
+      const reply = await join(client, r.room, known && known.plain);
+      const members = (reply.members || []).filter(n => lower(n) !== lower(view.me));
+      view.rooms.set(k, { ...room, members, plain: !!reply.plain, listed: r.joined ? r.members : r.members + 1 });
+      if (!r.joined) log(`joined #${r.room}`);
+      // New to this run (the app may have joined in an earlier run): fill in
+      // what the room already holds.
+      if (!known || known.problem) await loadHistory(client, r.room);
+    } catch (e) {
+      if (e.code === 'client_gone' || unreachable(e) || e.code === 'unregistered') throw e;
+      if (e.code === 'rate_limited') continue; // try on a later round
+      if (r.joined && known && !known.problem) { known.at = now; known.listed = r.members; continue; }
+      // The plain join is tried once, so a later round only sees "not found":
+      // keep the reason the first round gave.
+      const problem = known && known.problem && e.code === 'room_not_found' ? known.problem : roomProblem(r.room, e);
+      if (!known || known.problem !== problem) log(problem);
+      view.rooms.set(k, { ...room, problem });
+    }
+  }
+  for (const k of [...view.rooms.keys()]) if (!present.has(k)) view.rooms.delete(k);
+}
+
+const sharedName = () => `Another program is connected to mentischat as ${view.me}, so new messages may be missing here. Close it, and this page catches up within about a minute.`;
+
+// Keep one client signed in and up to date until it stops or gives up.
+async function watch(client) {
+  let signedIn = false, refreshAt = 0, more = false;
+  for (;;) {
+    try {
+      if (!signedIn) { await signIn(client); signedIn = true; refreshAt = 0; }
+      if (Date.now() >= refreshAt) { await refresh(client); refreshAt = Date.now() + REFRESH_MS; }
+      view.live = true;
+      view.error = null;
+      publishState();
+      // New messages: the client holds the live stream, and answers the
+      // moment one arrives.
+      const wait = more ? 0 : Math.max(0, refreshAt - Date.now());
+      const page = await client.ask('check_inbox', { agent: view.me, wait_ms: wait, limit: 100 }, wait);
+      addMessages(page.messages || []);
+      more = page.remaining > 0;
+      const shared = (page.warnings || []).some(w => /^name_shared/.test(w));
+      // Messages that went to the other program, or were dropped, are still
+      // in the rooms' history.
+      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem) await loadHistory(client, r.room);
+      view.blocked = shared ? sharedName() : null;
+    } catch (e) {
+      if (e.code === 'client_gone' || e.permanent) throw e;
+      if (e.code === 'inbox_leased' || e.code === 'name_shared') {
+        view.blocked = sharedName();
+        publishState();
+        await sleep(2000);
+        continue;
+      }
+      view.live = false;
+      view.error = explain(e);
+      publishState();
+      if (e.code === 'unregistered' || e.code === 'register_first') signedIn = false;
+      refreshAt = 0;
+      await sleep(2000);
+    }
+  }
+}
+
+let current = null, stopping = false;
+async function run() {
+  let delay = 1000;
+  while (!stopping) {
+    const bin = findMentischat();
+    view.install = !bin;
+    if (!bin) {
+      // Looking for a file is cheap, and the page recovers by itself once
+      // the program is there.
+      const text = env.MENTISCHAT_BIN ? `There is no program at MENTISCHAT_BIN (${env.MENTISCHAT_BIN}).` : 'The mentischat program isn\'t installed on this machine. Install it, and this page connects by itself.';
+      if (view.error !== text) log(text);
+      view.error = text;
+      publishState();
+      await sleep(3000);
+      continue;
+    }
+    const client = current = new MentisClient({ bin, serverArgs: watched.args, keyDir: home.keyDir });
+    const startedAt = Date.now();
+    try {
+      await client.start();
+      await watch(client);
+    } catch (e) {
+      if (stopping) return;
+      view.live = false;
+      view.error = e.permanent ? e.message : explain(e);
+      log(view.error);
+      publishState();
+      await client.stop();
+      if (e.permanent) return;
+    }
+    if (Date.now() - startedAt > HEALTHY_MS) delay = 1000;
+    await sleep(delay * (0.8 + Math.random() * 0.4));
+    delay = Math.min(delay * 2, 30000);
+  }
+}
+
+// ---- Serving the page ------------------------------------------------------
+
+const pages = new Set();
+let lastState = '';
+
+function send(res, event, data) { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
+function broadcast(event, data) { for (const res of pages) send(res, event, data); }
+function publishState() {
+  const s = JSON.stringify(snapshot());
+  if (s === lastState) return;
+  lastState = s;
+  for (const res of pages) res.write(`event: state\ndata: ${s}\n\n`);
+}
+
+const FILES = { '/': ['index.html', 'text/html'], '/regulars.css': ['regulars.css', 'text/css'], '/regulars.js': ['regulars.js', 'text/javascript'] };
+
+// The page has no login, so only this machine's own addresses may ask for it:
+// a website that points its own name at 127.0.0.1 gets nothing.
+const OPEN_TO_ALL = ['0.0.0.0', '::'].includes(CFG.host);
+const HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', CFG.host]);
+const allowedHost = req => OPEN_TO_ALL || HOSTS.has(String(req.headers.host || '').replace(/:\d+$/, ''));
+
+const web = http.createServer(async (req, res) => {
+  if (!allowedHost(req)) {
+    const here = `http://${CFG.host}:${web.address().port}`;
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end(`This page only answers at its own address. Open ${here} instead.\n`);
+    return;
+  }
+  if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+  const { pathname } = new URL(req.url, 'http://x');
+  const json = body => res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
+  if (pathname === '/events') {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+    send(res, 'state', snapshot());
+    send(res, 'messages', view.feed);
+    pages.add(res);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    req.on('close', () => { clearInterval(ping); pages.delete(res); });
+    return;
+  }
+  if (pathname === '/api/health') return json({ app: 'the-regulars', version: VERSION, server: watched.url });
+  if (pathname === '/api/state') return json({ ...snapshot(), messages: view.feed.length });
+  const f = FILES[pathname];
+  if (!f) { res.writeHead(404).end('not found'); return; }
+  try {
+    const body = await readFile(path.join(PUBLIC, f[0]));
+    res.writeHead(200, { 'content-type': f[1] + '; charset=utf-8', 'cache-control': 'no-store' }).end(body);
+  } catch (e) {
+    res.writeHead(500).end(String(e));
+  }
+});
+
+// Whether the page at `url` is this app, watching the same mentischat.
+async function isThisApp(url) {
+  try {
+    const r = await (await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) })).json();
+    return r.app === 'the-regulars' && r.server === watched.url;
+  } catch (_) { return false; }
+}
+
+function openPage(url) {
+  if (!CFG.open) return;
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+  const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+  child.on('error', () => {}); // no browser here: the address is in the log
+  child.unref();
+}
+
+const listen = port => new Promise((resolve, reject) => {
+  web.once('error', reject);
+  web.listen(port, CFG.host, () => { web.off('error', reject); resolve(web.address().port); });
+});
+
+function alreadyRunning(url) {
+  log(`${CFG.title} is already watching ${watched.label} at ${url}`);
+  openPage(url);
+  process.exit(0);
+}
+
+async function start() {
+  const pageHost = OPEN_TO_ALL ? '127.0.0.1' : CFG.host;
+  // Started a second time for the same mentischat: show the page that is
+  // already running.
+  const copy = home.running;
+  if (copy && await isThisApp(copy.url)) alreadyRunning(copy.url);
+  let port = CFG.port;
+  for (let tries = 0; ; tries++) {
+    try { port = await listen(port); break; } catch (e) {
+      if (e.code !== 'EADDRINUSE') { console.error(`Can't serve the page: ${e.message}`); process.exit(1); }
+      if (await isThisApp(`http://${pageHost}:${port}`)) alreadyRunning(`http://${pageHost}:${port}`);
+      port = tries < 20 ? port + 1 : 0; // another program has it: use the next one
+    }
+  }
+  const url = `http://${pageHost}:${port}`;
+  home.running = url;
+  log(`${CFG.title} at ${url}, watching ${watched.label}`);
+  openPage(url);
+  await run();
+}
+
+async function shutDown() {
+  if (stopping) return;
+  stopping = true;
+  home.forgetRunning();
+  if (current) await current.stop();
+  process.exit(0);
+}
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, shutDown);
+start();
