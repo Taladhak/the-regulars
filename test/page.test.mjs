@@ -430,6 +430,7 @@ describe('the page', real, () => {
     await p.js(`closeRoom()`);
     for (const [w, h] of [[1440, 900], [700, 800], [390, 800]]) {
       await p.size(w, h);
+      assert.ok(await p.js(`(() => { const a = $('.room[data-room=shut]').getBoundingClientRect(), b = $('.room[data-room=shut] .note span').getBoundingClientRect(); return Math.abs(a.left + a.right - b.left - b.right) <= 2; })()`), `the note is in the middle at ${w}`);
       await p.js(`$('#help summary').scrollIntoView()`);
       await p.press('#help summary');
       assert.match(await p.js(`$('#helpbody').innerText`), /\/invite Viewer/);
@@ -570,18 +571,23 @@ describe('the page', real, () => {
   });
 
   test('a message that arrived late stays new when the app starts again, until it is read', async t => {
-    const s = await scene(t), later = await scene(t), T = Date.now() - 6e5, one = (id, room = 'books') => ({ id: String(id), createdAt: new Date(T + id * 1000).toISOString(), from: 'Ada', room, body: `number ${id}`, verified: true });
+    const s = await scene(t), first = await scene(t), later = await scene(t), T = Date.now() - 6e5, one = (id, room = 'books') => ({ id: String(id), createdAt: new Date(T + id * 1000).toISOString(), from: 'Ada', room, body: `number ${id}`, verified: true });
     const same = {
       register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Ada' }] }, join_room: { members: ['Ada', 'Viewer'] },
       list_rooms: { rooms: ['books', 'shop'].map(room => ({ room, private: false, members: 2, joined: true })) },
     };
     const next = await later.fakeClient({ ...same, 'history books': { messages: [one(3), one(4), one(6)] }, 'history shop': { messages: [one(5, 'shop')] }, check_inbox: { messages: [], remaining: 0 } });
+    // The page is open and has read what there was before the late ones come.
+    const before = await first.fakeClient({ ...same, 'history books': { messages: [one(3), one(6)] }, 'history shop': { messages: [] }, check_inbox: { messages: [], remaining: 0 } });
     const { file } = await s.fakeClient({ ...same,
       'history books': [{ messages: [one(3), one(6)] }, { messages: [one(3), one(4), one(6)] }], 'history shop': [{ messages: [] }, { messages: [one(5, 'shop')] }],
       check_inbox: [{ messages: [], remaining: 0 }, { messages: [one(4), one(5, 'shop')], remaining: 0 }, { messages: [], remaining: 0 }],
     });
-    const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file } }), p = await open(s, a.url), both = [2, { books: '1 new', shop: '1 new' }];
-    await waitFor('both late ones', () => p.js(`state.feed.length === 4`));
+    const o = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: before.file } }), p = await open(s, o.url), both = [2, { books: '1 new', shop: '1 new' }];
+    await waitFor('all to be read', () => p.js(`seen?.seq === 6`));
+    await s.stop(o.child);
+    const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file }, port: o.port });
+    await waitFor('both late ones', () => p.js(`state.connected && state.feed.length === 4`));
     assert.deepEqual(await p.js(counts), both);
     const again = async (app, signal) => {
       await s.stop(app.child, signal);
@@ -654,8 +660,15 @@ describe('the page', real, () => {
       for (const text of await p.js(`$$('.table.ask .by b').map(b => b.textContent)`)) seen.add(text);
     }
     assert.ok(seen.has('Open question from Sales') && seen.has('Sales asks'), 'long where it fits, short where it does not');
+    // A long name, and the room its owner went to, both whole.
+    await p.js(`news({ garden: ['Fern'], website: ['Greenhouse-Coordinator'], a: [], b: [], c: [] }, [[21, 'Greenhouse-Coordinator', 'garden', 'The plan is on the table.', 30], [22, 'Greenhouse-Coordinator', 'website', 'Here now.', 1]])`);
+    for (const [w, h] of [...SIZES, [1366, 768], [1024, 768], [390, 844], [320, 568]]) {
+      await p.size(w, h);
+      assert.deepEqual(await p.js(`[$('.room[data-room=garden] .now').textContent, $$('.table .by b, .table .now').filter(b => b.offsetWidth && b.scrollWidth > b.clientWidth).map(b => b.textContent)]`), ['now in #website', []], `both whole at ${w}x${h}`);
+      assert.deepEqual(await p.js(FITS), FINE, `both whole at ${w}x${h}`);
+    }
     // Also beside "not verified", in a room where others sign.
-    await p.js(`news({ blog: ['Duet'], naming: ['Coordinator'], outreaches: ['Sales'] }, [[5, 'Duet', 'outreaches', 'signed'], [6, 'Sales', 'outreaches', 'Waiting for your reply. Do you agree?', 0, { verified: false }], [7, 'Duet', 'naming', 'signed'], [8, 'Coordinator', 'naming', 'Waiting for your reply. And you?', 0, { verified: false }]])`);
+    await p.js(`news({ blog: ['Duet'], naming: ['Coordinator'], outreaches: ['Sales'] }, [[25, 'Duet', 'outreaches', 'signed'], [26, 'Sales', 'outreaches', 'Waiting for your reply. Do you agree?', 0, { verified: false }], [27, 'Duet', 'naming', 'signed'], [28, 'Coordinator', 'naming', 'Waiting for your reply. And you?', 0, { verified: false }]])`);
     for (const [w, h] of [...SIZES, [1366, 768], [1024, 768], [390, 844], [320, 568]]) {
       await p.size(w, h);
       assert.deepEqual(await p.js(cut), [], `not verified at ${w}x${h}`);

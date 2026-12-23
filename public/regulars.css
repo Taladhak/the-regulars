@@ -91,13 +91,11 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .table::before, .table::after { content: ""; position: absolute; left: 14px; bottom: -20px; width: 10px; height: 7px; background: var(--wood-dark); }
 .table::after { left: auto; right: 14px; }
 .table p { overflow-wrap: anywhere; text-wrap: pretty; }
-.table .by { display: flex; align-items: baseline; gap: 10px; color: var(--ink2); font-size: 14px; overflow-wrap: normal; }
-/* "Not verified" goes below the name where both don't fit. */
-.table .by:has(.doubt) { flex-wrap: wrap; row-gap: 0; }
+/* What doesn't fit beside a name goes below it, so that neither is cut. */
+.table .by { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; color: var(--ink2); font-size: 14px; overflow-wrap: normal; }
 .table .who { display: flex; align-items: baseline; gap: 10px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .table .by b { min-width: 0; overflow: hidden; color: var(--ink); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-/* The name keeps its width; what is beside it gets the rest. */
-.table .now { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table .now { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table .doubt { flex: none; font-weight: 600; white-space: nowrap; }
 .table .by time { flex: none; margin-left: auto; white-space: nowrap; }
 .table .say { margin-top: 2px; font-size: 16px; line-height: 1.4; }
@@ -109,7 +107,7 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .ask .point { background: var(--ask); }
 .point.low { top: auto; bottom: -20px; height: 21px; clip-path: polygon(0 0, 100% 0, 50% 100%); }
 .q { flex: none; align-self: center; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--ask-ink); color: var(--ask); font-size: 13px; font-weight: 700; line-height: 1; }
-.note { position: absolute; inset: var(--band) 0 0; display: grid; place-content: center; padding: 16px 28px; font-size: 15px; text-align: center; text-wrap: balance; }
+.note { position: absolute; inset: var(--band) 0 0; display: grid; place-content: center; justify-items: center; padding: 16px 28px; font-size: 15px; text-align: center; text-wrap: balance; }
 .note span { width: min(364px, 100%); padding: 11px 18px 12px; border: 6px solid var(--wood); border-radius: 8px; background: var(--table); background-clip: padding-box; box-shadow: 0 8px 0 var(--wood-dark), 0 20px 0 -4px var(--shade); color: var(--ink); overflow-wrap: anywhere; }
 .door { position: absolute; z-index: 1; background: var(--floor); box-shadow: -4px 0 var(--jamb), 4px 0 var(--jamb); }
 .door.side { box-shadow: 0 -5px var(--jamb), 0 5px var(--jamb); }
