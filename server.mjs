@@ -61,6 +61,7 @@ const ROOM_RETRY_MS = Number(env.REGULARS_ROOM_RETRY_MS || 60000); // try a room
 const HISTORY_PER_ROOM = 200;     // messages loaded from each room when it is first joined
 const LOCKED_TRIES = 5;           // rounds in which an encrypted room may still lack its key
 const FEED_MAX = 2000;
+const LATE_MAX = 1000;
 const KEEP_PER_ROOM = 20;         // the newest of every room stay, however busy the others are
 const HEALTHY_MS = 30000;         // a client that ran this long restarts without delay
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
@@ -72,14 +73,16 @@ const home = new Home(watched.url);
 
 // ---- What the app knows ----------------------------------------------------
 
+const kept = home.life;
 const view = {
   me: null,            // this app's name on the server
   agents: [],          // [{ name, lastSeen }]
-  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, locked, problem }
+  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, locked, again, partial, problem }
   feed: [],            // messages, oldest first
   ids: new Set(),      // of the messages in the feed: see idOf
-  life: home.life.life || randomUUID(), // changes when mentischat lost its data, so that its ids mean other messages
-  marks: new Map(Object.entries(home.life.marks || {})), // lower(room) -> { id, at }: its newest message, also from earlier runs
+  life: kept.life || randomUUID(), // changes when mentischat lost its data, so that its ids mean other messages
+  marks: new Map(Object.entries(kept.marks || {})), // lower(room) -> { id, at }: its newest message, also from earlier runs
+  late: new Map(Object.entries(kept.late || {})),   // idOf -> came, for each message that came after one with a higher id
   live: false,         // signed in, and mentischat is answering
   error: null,         // why it is not, in plain words
   install: false,      // the mentischat program is missing
@@ -103,19 +106,23 @@ function snapshot() {
     notice: view.notice,
     agents: view.agents.map(a => ({ name: a.name, seenSecsAgo: Math.max(0, Math.round((now - Date.parse(a.lastSeen)) / 1000)) })),
     rooms: [...view.rooms.values()].map(r => ({
-      room: r.room, public: r.public, problem: r.problem || null, members: (r.unasked ? speakers(r.room) : r.members).map(agent => ({ agent })),
+      room: r.room, public: r.public, problem: r.problem || null, partial: r.partial || null, members: (r.unasked ? speakers(r.room) : r.members).map(agent => ({ agent })),
     })),
   };
 }
 
+const idOf = m => `${m.id} ${m.createdAt}`;
+
 // A mentischat message as the page draws it. verified is false when the
 // client could not confirm who sent it; encrypted rooms prove it themselves.
 // came is set on a message that arrived while the app was watching, and only
-// goes up. The page needs it for one that arrives after others with a higher id.
-let lastCame = 0;
+// goes up. The page needs it for one that arrives after others with a higher id,
+// so for those it is kept between runs.
+let lastCame = Math.max(kept.came || 0, ...view.late.values());
 function entry(m, live) {
+  const came = view.late.get(idOf(m)) || (live && (lastCame = Math.max(lastCame + 1, Date.now())));
   return {
-    ...(live ? { came: lastCame = Math.max(lastCame + 1, Date.now()) } : {}),
+    ...(came ? { came } : {}),
     seq: Number(m.id),
     id: String(m.id),
     kind: 'sent',
@@ -129,23 +136,25 @@ function entry(m, live) {
   };
 }
 
-const idOf = m => `${m.id} ${m.createdAt}`;
 // What an encrypted room looks like to a client that has no key for it yet.
-const undecoded = m => /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+// Those rooms are always private: in a public one it is only someone's words.
+const undecoded = m => !view.rooms.get(lower(m.room))?.public && /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
 
 // Only what is said in rooms. Mail to this app itself, such as the welcome
 // mentischat sends every new agent, is not part of anyone's conversation.
 function addMessages(list, live = false) {
-  const added = [];
+  const added = [], top = Math.max(0, ...[...view.marks.values()].map(m => m.id)), late = view.late.size;
   for (const m of list) {
     if (!m.room || undecoded(m) || view.ids.has(idOf(m))) continue;
     view.ids.add(idOf(m));
     const e = entry(m, live), mark = view.marks.get(lower(m.room));
+    if (live && e.seq < top) view.late.set(idOf(m), e.came);
     if (!mark || e.seq > mark.id) view.marks.set(lower(m.room), { id: e.seq, at: e.at });
     view.feed.push(e);
     added.push(e);
   }
   if (!added.length) return;
+  if (view.late.size > late) saveLife();
   view.feed.sort((a, b) => a.seq - b.seq);
   if (view.feed.length > FEED_MAX) {
     const newer = new Map(), keep = new Set();
@@ -171,13 +180,15 @@ function forget() {
   view.feed = [];
   view.ids.clear();
   view.marks.clear();
+  view.late.clear();
   for (const r of view.rooms.values()) r.full = false;
   publishState();
 }
 let savedLife = '';
 function saveLife() {
   if (view.marks.size > 500) for (const k of [...view.marks.keys()]) if (view.marks.size > 400 && !view.rooms.has(k)) view.marks.delete(k);
-  const now = { life: view.life, marks: Object.fromEntries(view.marks) }, text = JSON.stringify(now);
+  for (const id of view.late.keys()) if (view.late.size > LATE_MAX) view.late.delete(id);
+  const now = { life: view.life, came: lastCame, marks: Object.fromEntries(view.marks), late: Object.fromEntries(view.late) }, text = JSON.stringify(now);
   if (text !== savedLife) { home.life = now; savedLife = text; }
 }
 
@@ -280,13 +291,20 @@ async function loadHistory(client, name, again = false) {
   return !got.some(undecoded);
 }
 
+// Reads a room again that was read before. What it can't decode yet, a later
+// round tries again.
+async function readAgain(client, room) {
+  if (!await loadHistory(client, room.room, true)) Object.assign(room, { full: false, again: true });
+}
+
 // Messages as they arrive. One with a lower id than its room's newest is late,
 // or the first of a mentischat that started over: the room itself knows.
 async function receive(client, list) {
   const low = new Set(list.filter(m => m.room && !view.ids.has(idOf(m)) && Number(m.id) <= (view.marks.get(lower(m.room))?.id || 0)).map(m => m.room));
   let failed;
-  for (const name of low) try { await loadHistory(client, name, true); } catch (e) { failed = e; }
+  for (const name of low) try { await readAgain(client, view.rooms.get(lower(name)) || { room: name }); } catch (e) { failed = e; }
   addMessages(list, true);   // the inbox gives each message once, so also when that failed
+  for (const m of list) if (m.room && undecoded(m)) { const r = view.rooms.get(lower(m.room)); if (r) Object.assign(r, { full: false, again: r.again || r.full }); }
   if (failed && failed.code !== 'rate_limited') throw failed;
 }
 
@@ -298,10 +316,10 @@ async function refresh(client) {
   view.agents = agents.filter(a => lower(a.name) !== lower(view.me)).map(a => ({ name: a.name, lastSeen: a.lastSeen }));
   const now = Date.now(), present = new Set();
   for (const r of listed) {
-    const k = lower(r.room), known = view.rooms.get(k), tries = known?.locked || 0;
+    const k = lower(r.room), known = view.rooms.get(k), tries = known?.locked || 0, again = !!known?.again;
     present.add(k);
     if (known) known.public = !r.private;
-    const due = !known || (known.problem ? now - known.at > ROOM_RETRY_MS
+    const due = !known || (known.problem || known.partial ? now - known.at > ROOM_RETRY_MS
       : !known.full || !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
     if (!due) continue;
     const room = { room: r.room, public: !r.private, members: [], at: now };
@@ -328,13 +346,17 @@ async function refresh(client) {
     }
     // New to this run (the app may have joined in an earlier run), or joined
     // again: fill in what the room already holds. When that fails, a later round tries again.
-    const here = view.rooms.get(k);
+    const here = Object.assign(view.rooms.get(k), { locked: tries, again });
     if (here.full) continue;
     try {
-      here.full = await loadHistory(client, r.room);
-      here.locked = here.full ? 0 : tries + 1;
+      here.full = await loadHistory(client, r.room, again);
+      Object.assign(here, here.full ? { locked: 0, again: false, partial: null } : { locked: tries + 1 });
       // The key can be on its way. After a few rounds, say so and ask less often.
-      if (here.locked > LOCKED_TRIES) view.rooms.set(k, { ...room, locked: here.locked, problem: `#${r.room} is encrypted, and this app can't read it yet. If it stays like this, invite ${view.me} to the room again.` });
+      if (here.locked > LOCKED_TRIES) {
+        const then = `If it stays like this, invite ${view.me} to the room again.`;
+        if (view.feed.some(e => lower(e.room) === k)) here.partial = `This app can't read some newer messages here yet. ${then}`;
+        else view.rooms.set(k, { ...room, again, locked: here.locked, problem: `#${r.room} is encrypted, and this app can't read it yet. ${then}` });
+      }
     } catch (e) {
       if (fatal(e)) throw e;
       if (e.code === 'rate_limited') continue;
@@ -365,7 +387,7 @@ async function watch(client) {
       const shared = (page.warnings || []).some(w => /^name_shared/.test(w));
       // Messages that went to the other program, or were dropped, are still
       // in the rooms' history.
-      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem) await loadHistory(client, r.room, r.full);
+      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem && r.full) await readAgain(client, r);
       view.blocked = shared ? sharedName() : null;
     } catch (e) {
       if (e.code === 'client_gone' || e.permanent) throw e;

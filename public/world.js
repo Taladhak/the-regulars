@@ -19,7 +19,7 @@ const state = {
   install: null,       // the command that installs mentischat, when it is missing
   notice: null,        // something to know that is not an error
   agents: [],          // [{ name, seenSecsAgo }]
-  rooms: [],           // [{ room, public, problem, members: [name] }], in name order
+  rooms: [],           // [{ room, public, problem, partial, members: [name] }], in name order
   feed: [],            // room messages, oldest first: { seq, id, at, t, from, room, text, encrypted, verified, came }
   loaded: false,       // the messages so far have come
   ready: false,        // loaded and connected, at least once

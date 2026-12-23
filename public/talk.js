@@ -109,13 +109,14 @@ function fill() {
 }
 function whoIsHere() {
   const r = roomNamed(view.open);
-  if (!r) { setHtml($('#who'), `#${esc(view.open)} has closed.`); $('#all').hidden = true; return; }
+  if (!r) { setHtml($('#who'), `#${esc(view.open)} has closed.`); $('#all').hidden = $('#proof').hidden = true; return; }
   const out = membersElsewhere(r.room), places = [...new Set(out.map(m => placeOf(m) || ''))];
   const text = r.problem ? (r.public ? 'Closed to this app' : 'Private room')
-    : [presence(peopleIn(r.room)), ...places.map(p => { const l = out.filter(m => (placeOf(m) || '') === p); return `${listed(l)} ${l.length === 1 ? 'is' : 'are'} ${p ? 'in #' + p : 'out'}.`; }),
-      allUnproven(r.room) ? 'Messages here aren\'t signed, so names aren\'t proven.' : ''].filter(Boolean).join(' ');
-  const who = $('#who'), all = $('#all');
+    : [presence(peopleIn(r.room)), ...places.map(p => { const l = out.filter(m => (placeOf(m) || '') === p); return `${listed(l)} ${l.length === 1 ? 'is' : 'are'} ${p ? 'in #' + p : 'out'}.`; })].filter(Boolean).join(' ');
+  const who = $('#who'), all = $('#all'), proof = r.problem ? '' : [allUnproven(r.room) ? 'Messages here aren\'t signed, so names aren\'t proven.' : '', r.partial].filter(Boolean).join(' ');
   setHtml(who, esc(text));
+  setHtml($('#proof'), esc(proof));
+  $('#proof').hidden = !proof;
   // Names that do not fit in the lines there are can be opened.
   if (!who.classList.contains('all')) all.hidden = who.scrollHeight <= who.clientHeight + 2;
   for (const flag of talk.querySelectorAll('.flag')) { const e = saidIn(r.room).find(x => x.id === flag.parentNode.dataset.id); if (e) setFlag(flag, e); }

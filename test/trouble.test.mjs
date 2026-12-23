@@ -125,6 +125,49 @@ describe('keeps going', real, () => {
     assert.equal((await a.room('secret')).problem, null);
   });
 
+  test('when an encrypted room moves on to a key that is not here yet: reads it again', async t => {
+    const s = await scene(t), one = (id, body) => ({ id: String(id), createdAt: new Date(Date.now() - 1e6 + id).toISOString(), from: 'Alpha', room: 'secret', body });
+    const { file } = await s.fakeClient({
+      register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha' }] }, join_room: { members: ['Alpha', 'Viewer'] },
+      list_rooms: { rooms: [{ room: 'secret', private: true, members: 2, joined: true }] },
+      history: [{ messages: [one(1, 'first')] }, { messages: [one(1, 'first'), one(2, 'mls/1 app 2 00ff')] }, { messages: [one(1, 'first'), one(2, 'second')] }],
+      check_inbox: [{ messages: [one(2, 'mls/1 app 2 00ff')], remaining: 0 }, { messages: [], remaining: 0 }],
+    });
+    const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file } });
+    await waitFor('the second message', () => a.has('second'));
+    const feed = await a.feed();
+    assert.deepEqual(feed.map(e => [e.text, !!e.came]), [['first', false], ['second', true]]);
+  });
+
+  test('when a key never comes: says so, keeps what it could read, and recovers', async t => {
+    const s = await scene(t), one = (id, room, body) => ({ id: String(id), createdAt: new Date(Date.now() - 1e6 + id).toISOString(), from: 'Alpha', room, body }), many = (n, x, then) => [...Array(n).fill(x), then];
+    const { file } = await s.fakeClient({
+      register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha' }] }, check_inbox: { messages: [], remaining: 0 }, join_room: { error: 'forbidden', message: 'not yet' },
+      list_rooms: { rooms: ['shut', 'part'].map(room => ({ room, private: true, members: 2, joined: true })) },
+      'history shut': many(6, { messages: [one(1, 'shut', 'mls/1 app 1 00ff')] }, { messages: [one(1, 'shut', 'opened')] }),
+      'history part': many(6, { messages: [one(2, 'part', 'readable'), one(3, 'part', 'mls/1 app 1 00ff')] }, { messages: [one(2, 'part', 'readable'), one(3, 'part', 'newer')] }),
+    });
+    const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file, REGULARS_ROOM_RETRY_MS: '6000' } });
+    await waitFor('both notes', async () => (await a.room('shut'))?.problem && (await a.room('part'))?.partial, 45000);
+    assert.match((await a.room('shut')).problem, /^#shut is encrypted, and this app can't read it yet\. .* invite Viewer/);
+    assert.match((await a.room('part')).partial, /^This app can't read some newer messages here yet\. .* invite Viewer/);
+    assert.equal((await a.room('part')).problem, null);
+    assert.deepEqual((await a.feed()).map(e => e.text), ['readable']);
+    await waitFor('the rest', async () => await a.has('opened') && await a.has('newer'), 30000);
+    await waitFor('the notes to go', async () => { const r = (await a.state()).rooms; return r.length === 2 && r.every(x => !x.problem && !x.partial); });
+  });
+
+  test('shows words in a public room that look like an encrypted message', async t => {
+    const s = await scene(t), m = await s.mentischat(), alpha = await s.agent(m, 'Alpha'), quote = 'mls/1 app 2 00ff';
+    await alpha.tool('create_room', { room: 'desk' });
+    await alpha.say('desk', quote);
+    const a = await s.app(m);
+    await waitFor('it from history', () => a.has(quote));
+    await alpha.say('desk', quote + 'ff');
+    await waitFor('it live', () => a.has(quote + 'ff'));
+    assert.equal((await a.room('desk')).problem, null);
+  });
+
   test('when a room\'s history can\'t be read at first: tries again', async t => {
     const s = await scene(t);
     const { file } = await s.fakeClient({

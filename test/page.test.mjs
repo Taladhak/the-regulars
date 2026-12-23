@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { LONG, NEEDS_BIN, scene, sleep, waitFor } from './helpers.mjs';
+import { LONG, NEEDS_BIN, files, scene, sleep, waitFor } from './helpers.mjs';
 
 const CHROME = [process.env.CHROME_BIN, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(f => f && existsSync(f));
@@ -95,7 +95,7 @@ async function handFed(t, env = {}) {
       const names = agents || [...new Set(Object.values(rooms).flat())];
       applyState({ connected: true, viewer: 'Viewer', server: state.server, life, agents: roster(names), rooms: Object.entries(rooms).map(([room, m]) => ({ room, public: true, problem: null, members: m.map(agent => ({ agent })) })) });
       update();
-      if (messages.length) update(addMessages(messages.map(([seq, from, room, text, minutesAgo = 0, more]) => ({ ...more, seq, id: String(seq), at: new Date(Date.now() - minutesAgo * 60000).toISOString(), from, room, text, verified: true, encrypted: false }))));
+      if (messages.length) update(addMessages(messages.map(([seq, from, room, text, minutesAgo = 0, more]) => ({ seq, id: String(seq), at: new Date(Date.now() - minutesAgo * 60000).toISOString(), from, room, text, verified: true, encrypted: false, ...more }))));
     }; 0`);
   await p.setUp();
   return p;
@@ -384,7 +384,7 @@ describe('the page', real, () => {
     // Read one room: the other stays new.
     await p.press('#n-ask');
     assert.equal(await p.js(`view.open`), 'lab', 'the question leads to its room');
-    assert.match(await p.js(`$('#who').textContent`), /Messages here aren't signed, so names aren't proven\.$/);
+    assert.match(await p.js(`$('#proof').innerText`), /^Messages here aren't signed, so names aren't proven\.$/);
     assert.match(await p.js(`$('.flag').textContent`), /Open question/);
     await waitFor('it to count as read', async () => (await p.js(counts))[0] === 1);
     assert.equal(await p.js(`$('#next').textContent`), '1 new in #den');
@@ -569,6 +569,44 @@ describe('the page', real, () => {
     assert.deepEqual(p.errors, []);
   });
 
+  test('a message that arrived late stays new when the app starts again, until it is read', async t => {
+    const s = await scene(t), later = await scene(t), T = Date.now() - 6e5, one = (id, room = 'books') => ({ id: String(id), createdAt: new Date(T + id * 1000).toISOString(), from: 'Ada', room, body: `number ${id}`, verified: true });
+    const same = {
+      register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Ada' }] }, join_room: { members: ['Ada', 'Viewer'] },
+      list_rooms: { rooms: ['books', 'shop'].map(room => ({ room, private: false, members: 2, joined: true })) },
+    };
+    const next = await later.fakeClient({ ...same, 'history books': { messages: [one(3), one(4), one(6)] }, 'history shop': { messages: [one(5, 'shop')] }, check_inbox: { messages: [], remaining: 0 } });
+    const { file } = await s.fakeClient({ ...same,
+      'history books': [{ messages: [one(3), one(6)] }, { messages: [one(3), one(4), one(6)] }], 'history shop': [{ messages: [] }, { messages: [one(5, 'shop')] }],
+      check_inbox: [{ messages: [], remaining: 0 }, { messages: [one(4), one(5, 'shop')], remaining: 0 }, { messages: [], remaining: 0 }],
+    });
+    const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file } }), p = await open(s, a.url), both = [2, { books: '1 new', shop: '1 new' }];
+    await waitFor('both late ones', () => p.js(`state.feed.length === 4`));
+    assert.deepEqual(await p.js(counts), both);
+    const again = async (app, signal) => {
+      await s.stop(app.child, signal);
+      const b = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: next.file }, port: a.port });
+      await waitFor('its messages', async () => (await b.feed()).length === 4);
+      await p.reload();
+      await waitFor('the page', () => p.js(`state.ready && state.feed.length === 4`));
+      return b;
+    };
+    const b = await again(a);
+    assert.deepEqual(await p.js(counts), both, 'after a restart');
+    await p.js(`openRoom('books')`);
+    await waitFor('one to be read', async () => (await p.js(counts))[0] === 1);
+    await p.js(`closeRoom()`);
+    const c = await again(b, 'SIGKILL');
+    assert.deepEqual(await p.js(counts), [1, { shop: '1 new' }], 'after a crash, only the one not read');
+    await p.js(`openRoom('shop')`);
+    await waitFor('the other', async () => (await p.js(counts))[0] === 0);
+    await again(c);
+    assert.deepEqual(await p.js(counts), [0, {}]);
+    const kept = await readFile((await files(path.join(s.dir, 'home'))).find(f => f.endsWith('life.json')), 'utf8');
+    assert.ok(!/number|Ada/.test(kept), 'no words and no names are kept');
+    assert.deepEqual(p.errors, []);
+  });
+
   test('a very long message is read once its real end was on the screen', async t => {
     const p = await handFed(t), end = `new Promise(r => { talk.scrollTop = 1e7; setTimeout(r, 150); })`;
     await p.js(`news({ den: ['Ada'] }, [[1, 'Ada', 'den', 'first', 60]])`);
@@ -593,16 +631,16 @@ describe('the page', real, () => {
     await ash.say('studio', 'signed');
     await m.plain('POST', '/messages', { from: 'Fern', room: 'garden', body: 'not signed' });
     await waitFor('both messages', async () => await a.has('signed') && await a.has('not signed'));
-    const p = await open(s, a.url), note = /Messages here aren't signed, so names aren't proven\.$/;
+    const p = await open(s, a.url), note = /^Messages here aren't signed, so names aren't proven\.$/;
     await waitFor('the page', () => p.js(`state.ready && state.feed.length === 2`));
     await p.js(`openRoom('garden')`);
-    assert.match(await p.js(`$('#who').textContent`), note);
+    assert.match(await p.js(`$('#proof').innerText`), note);
     await p.js(`openRoom('studio')`);
-    assert.doesNotMatch(await p.js(`$('#who').textContent`), note);
+    assert.deepEqual(await p.js(`[$('#proof').hidden, $('#proof').textContent]`), [true, '']);
     // The first signed message in a room marks the ones that are not, also those already listed.
     await p.js(`openRoom('garden'); update(addMessages([{ seq: 99, id: '99', from: 'Ash', room: 'garden', text: 'proven', at: new Date().toISOString(), verified: true }]))`);
     assert.deepEqual(await p.js(`$$('.msg').map(x => !!x.querySelector('.warn'))`), [true, false]);
-    assert.doesNotMatch(await p.js(`$('#who').textContent`), note);
+    assert.deepEqual(await p.js(`[$('#proof').hidden, $('#proof').textContent]`), [true, '']);
     assert.deepEqual(p.errors, []);
   });
 
@@ -616,18 +654,28 @@ describe('the page', real, () => {
       for (const text of await p.js(`$$('.table.ask .by b').map(b => b.textContent)`)) seen.add(text);
     }
     assert.ok(seen.has('Open question from Sales') && seen.has('Sales asks'), 'long where it fits, short where it does not');
+    // Also beside "not verified", in a room where others sign.
+    await p.js(`news({ blog: ['Duet'], naming: ['Coordinator'], outreaches: ['Sales'] }, [[5, 'Duet', 'outreaches', 'signed'], [6, 'Sales', 'outreaches', 'Waiting for your reply. Do you agree?', 0, { verified: false }], [7, 'Duet', 'naming', 'signed'], [8, 'Coordinator', 'naming', 'Waiting for your reply. And you?', 0, { verified: false }]])`);
+    for (const [w, h] of [...SIZES, [1366, 768], [1024, 768], [390, 844], [320, 568]]) {
+      await p.size(w, h);
+      assert.deepEqual(await p.js(cut), [], `not verified at ${w}x${h}`);
+      assert.deepEqual(await p.js(`$$('.table.ask').filter(t => t.offsetWidth).filter(t => { const d = t.querySelector('.doubt'), a = t.getBoundingClientRect(), b = d?.getBoundingClientRect(); return d ? b.width < 60 || b.right > a.right || b.bottom > a.bottom : t.closest('.room').dataset.room !== 'sales'; }).length`), 0, `the note is whole at ${w}x${h}`);
+      assert.deepEqual(await p.js(FITS), FINE, `not verified at ${w}x${h}`);
+    }
     assert.deepEqual(p.errors, []);
   });
 
   test('keeps room for the messages, and the way back, when many names are shown', async t => {
     const p = await handFed(t);
-    await p.js(`news({ den: Array.from({ length: 40 }, (_, i) => 'LongParticipantName' + i) }, [[1, 'LongParticipantName1', 'den', 'hello', 5]]); openRoom('den')`);
+    await p.js(`news({ den: Array.from({ length: 40 }, (_, i) => 'LongParticipantName' + i) }, [[1, 'LongParticipantName1', 'den', 'hello', 5, { verified: false }]]); openRoom('den')`);
     for (const [w, h] of [[390, 844], [375, 667], [320, 568], [740, 360], [1440, 900], [1280, 720]]) {
       await p.size(w, h);
+      const proof = `(() => { const e = $('#proof'), r = e.getBoundingClientRect(); return /names aren't proven/.test(e.innerText) && r.height > 15 && e.scrollHeight <= e.clientHeight + 1 && r.bottom <= talk.getBoundingClientRect().top + 1; })()`;
+      assert.ok(await p.js(proof), `names are unproven, in sight at ${w}x${h}`);
       if (await p.js(`$('#all').hidden`)) continue;
       await p.press('#all');
       const r = await p.js(`({ all: $('#all').getBoundingClientRect().bottom <= innerHeight, back: $('#back').getBoundingClientRect().bottom <= innerHeight, words: talk.clientHeight, scrolls: $('#who').scrollHeight > $('#who').clientHeight, page: document.documentElement.scrollHeight <= innerHeight })`);
-      assert.ok(r.all && r.back && r.page && r.words >= 100, `${w}x${h}: ${JSON.stringify(r)}`);
+      assert.ok(r.all && r.back && r.page && r.words >= 100 && await p.js(proof), `${w}x${h}: ${JSON.stringify(r)}`);
       await p.js(`$('#who').scrollTop = 1e6`);
       assert.ok(await p.js(`$('#who').scrollTop + $('#who').clientHeight >= $('#who').scrollHeight - 2`), 'the last name can be reached');
       await p.press('#all');

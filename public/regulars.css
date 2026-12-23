@@ -92,6 +92,9 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .table::after { left: auto; right: 14px; }
 .table p { overflow-wrap: anywhere; text-wrap: pretty; }
 .table .by { display: flex; align-items: baseline; gap: 10px; color: var(--ink2); font-size: 14px; overflow-wrap: normal; }
+/* "Not verified" goes below the name where both don't fit. */
+.table .by:has(.doubt) { flex-wrap: wrap; row-gap: 0; }
+.table .who { display: flex; align-items: baseline; gap: 10px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .table .by b { min-width: 0; overflow: hidden; color: var(--ink); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 /* The name keeps its width; what is beside it gets the rest. */
 .table .now { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -162,6 +165,8 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 #read > footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 64px; padding: 0 20px; border-top: 1px solid var(--line); }
 #next { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #down { flex: none; margin-left: auto; background: var(--ink); color: var(--hall); }
+/* What to know about the messages themselves: never cut, however many names there are. */
+#proof { flex: none; padding: 8px 32px; border-bottom: 1px solid var(--line); color: var(--ink2); font-size: 14px; line-height: 1.35; text-wrap: pretty; }
 #talk { flex: 1; position: relative; padding: 0 32px 28px; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 #talk:focus-visible { outline-offset: -3px; }
 #earlier { display: block; margin: 16px auto 4px; }
@@ -217,12 +222,14 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
   #read > header { min-height: 62px; padding: 8px 12px 8px 20px; }
   #read h2 { position: static; width: auto; height: auto; clip-path: none; }
   #who { margin-top: 3px; font-size: 14px; }
+  #proof { padding: 6px 20px; }
   #talk { padding: 0 20px 20px; }
 }
 @media (max-width: 900px) and (max-height: 600px) {
   .reading #floor { display: none; }
   #read { border-top: 0; }
   #who { -webkit-line-clamp: 1; }
+  #who.all { max-height: 22vh; }
 }
 @media (max-width: 760px) {
   #hall { height: 58px; }
