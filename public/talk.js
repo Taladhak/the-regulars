@@ -27,16 +27,22 @@ const elFor = id => talk.querySelector(`.msg[data-id="${CSS.escape(id)}"]`);
 // ---- One message -----------------------------------------------------------
 
 function message(e) {
-  const asked = asks(e), el = make('article', 'msg'), doubt = unproven(e);
+  const asked = asks(e), el = make('article', 'msg');
   el.dataset.id = e.id;
   el.setAttribute('aria-label', `${e.from}, ${clock(e.t)}${asked ? ', asked for a reply' : ''}`);
   const from = make('header', 'from', `<canvas></canvas><b>${esc(e.from)}</b><time datetime="${esc(e.at)}">${clock(e.t)}</time>${reading.fresh.has(e.id) ? '<em>New</em>' : ''}`);
   paint(from.firstChild, e.from, colorOf(e.from), 3, { head: 1 });
   el.append(from);
   if (asked) { const flag = make('p', 'flag', '<span class="q" aria-hidden="true">?</span><span></span>'); el.append(flag); setFlag(flag, e); }
-  if (doubt) el.append(make('p', 'warn', `This may not be ${esc(e.from)}. The sender isn't verified.`));
   el.append(words(e));
+  setWarning(el, e);
   return el;
+}
+// The first signed message in a room makes the ones that are not stand out.
+function setWarning(el, e) {
+  const old = el.querySelector(':scope > .warn'), doubt = unproven(e);
+  if (!doubt) old?.remove();
+  else if (!old) el.querySelector(':scope > .copy').before(make('p', 'warn', `This may not be ${esc(e.from)}. The sender isn't verified.`));
 }
 function words(e) {
   const text = messageText(e);
@@ -74,7 +80,8 @@ function fill() {
   for (const el of messageEls()) if (!ids.has(el.dataset.id)) el.remove();
   let at = null;   // the message after the one being placed
   for (let i = l.length - 1; i >= 0; i--) {
-    const el = elFor(l[i].id) || message(l[i]);
+    const old = elFor(l[i].id), el = old || message(l[i]);
+    if (old) setWarning(old, l[i]);
     if (!el.isConnected) talk.insertBefore(el, at);
     at = el.previousElementSibling?.matches('.since') ? el.previousElementSibling : el;
   }
@@ -106,7 +113,7 @@ function whoIsHere() {
   const out = membersElsewhere(r.room), places = [...new Set(out.map(m => placeOf(m) || ''))];
   const text = r.problem ? (r.public ? 'Closed to this app' : 'Private room')
     : [presence(peopleIn(r.room)), ...places.map(p => { const l = out.filter(m => (placeOf(m) || '') === p); return `${listed(l)} ${l.length === 1 ? 'is' : 'are'} ${p ? 'in #' + p : 'out'}.`; }),
-      state.feed.length && !signedRooms.size ? 'Messages here aren\'t signed, so names aren\'t proven.' : ''].filter(Boolean).join(' ');
+      allUnproven(r.room) ? 'Messages here aren\'t signed, so names aren\'t proven.' : ''].filter(Boolean).join(' ');
   const who = $('#who'), all = $('#all');
   setHtml(who, esc(text));
   // Names that do not fit in the lines there are can be opened.
@@ -125,7 +132,7 @@ function refill(news) {
   else if (m?.isConnected) talk.scrollTop = m.offsetTop - top;
 }
 
-// mentischat lost its data, so its ids mean other messages now.
+// Another mentischat, or one that lost its data: its ids mean other messages.
 function forget() {
   state.restarted = false;
   reading.from = 0;
@@ -158,12 +165,13 @@ function afterScroll() {
   const top = talk.scrollTop, bottom = top + talk.clientHeight, all = messageEls(), byId = new Map(saidIn(view.open).map(e => [e.id, e]));
   const unread = all.filter(m => reading.fresh.has(m.dataset.id) && byId.has(m.dataset.id) && isNew(byId.get(m.dataset.id)));
   // A message is read once its first line and its last line have both been on
-  // the screen. Jumping past one does not count.
+  // the screen. Jumping past one does not count, and neither does the end of a
+  // very long one that is not shown in full.
   const half = m => reading.half.get(m.dataset.id) || {}, done = [];
   if (!document.hidden) for (const m of unread) {
     const h = { ...half(m) };
     if (m.offsetTop >= top - 1 && m.offsetTop + Math.min(FIRST_LINE, m.offsetHeight) <= bottom + 6) h.start = true;
-    if (endOf(m) > top && endOf(m) <= bottom + 6) h.end = true;
+    if (endOf(m) > top && endOf(m) <= bottom + 6 && !m.querySelector('.more[aria-expanded=false]')) h.end = true;
     reading.half.set(m.dataset.id, h);
     if (h.start && h.end) { done.push(m); reading.half.delete(m.dataset.id); }
   }
@@ -206,8 +214,7 @@ function openRoom(room, id) {
   document.body.classList.add('reading');
   read.hidden = false;
   $('#room').textContent = '#' + room;
-  $('#who').classList.remove('all');
-  $('#all').textContent = 'Show everyone';
+  showAll(false);
   talk.setAttribute('aria-label', `#${room} messages, oldest first`);
   talk.replaceChildren();
   fill();
@@ -246,10 +253,15 @@ function remember(room) {
 }
 addEventListener('popstate', () => { stepped = false; closeRoom(); });
 $('#back').onclick = closeRoom;
-$('#all').onclick = () => {
-  $('#all').textContent = $('#who').classList.toggle('all') ? 'Show fewer' : 'Show everyone';
-  whoIsHere();
-};
+// A long list of names scrolls by itself, so that the messages keep their room.
+function showAll(yes) {
+  const who = $('#who');
+  who.classList.toggle('all', yes);
+  who.scrollTop = 0;
+  if (yes) who.tabIndex = 0; else who.removeAttribute('tabindex');
+  $('#all').textContent = yes ? 'Show fewer' : 'Show everyone';
+}
+$('#all').onclick = () => { showAll(!$('#who').classList.contains('all')); whoIsHere(); };
 $('#down').onclick = () => {
   const to = $('#down').dataset.back ? null : reading.next, from = talk.scrollTop;
   if ($('#down').dataset.back) { talk.scrollTop = reading.origin; reading.origin = null; }

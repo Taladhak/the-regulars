@@ -14,6 +14,7 @@ const written = new WeakMap();
 function setHtml(el, html) { if (written.get(el) !== html) { written.set(el, html); el.innerHTML = html; } }
 
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
+calm.addEventListener('change', () => { if (calm.matches) arriveAll(); });
 const view = {
   open: null,          // the room being read
   still: memory.get('regulars.paused') === true,
@@ -336,7 +337,7 @@ function setTable(card, r, B, { here, last, question, roomy, huge, measuring, he
 const measured = new Map();   // message, size and lines -> how many letters
 function mostWords(table, e, r, { question, speaker, width, rows, huge, roomy }) {
   const max = Math.floor((width - (roomy ? 60 : 44)) / (huge ? 14.4 : roomy ? 9.8 : 8.1)) * rows - 6, line = (huge ? 28 : roomy ? 19 : 16) * 1.4;
-  const html = max => wordsOn(e, r, { question, speaker, width, max }), key = [e.id, e.t, Math.round(width), rows, huge, roomy].join(' ');
+  const html = max => wordsOn(e, r, { question, speaker, width, max, big: huge ? 1.4 : roomy ? 1.1 : 1 }), key = [e.id, e.t, Math.round(width), rows, huge, roomy].join(' ');
   if (measured.size > 3000) measured.clear();
   if (!measured.has(key)) measured.set(key, [1.5, 1.35, 1.2, 1.1].map(more => Math.round(max * more)).find(more => {
     if (brief(e, more) === brief(e, max)) return false;
@@ -345,11 +346,14 @@ function mostWords(table, e, r, { question, speaker, width, rows, huge, roomy })
   }) || max);
   return html(measured.get(key));
 }
-function wordsOn(e, r, { question, speaker, width, max }) {
-  const when = ago(e.t), place = speaker ? null : placeOf(e.from), doubt = unproven(e);
-  const aside = doubt ? '<span class="doubt">not verified</span>' : place && !same(place, r.room) ? `<span class="now">now in #${esc(place)}</span>` : '';
-  const long = question && (19 + e.from.length) * 7.8 + when.length * 7.4 + 46 + (doubt ? 100 : 0) < width - 42;
-  return `<p class="by">${question ? '<span class="q" aria-hidden="true">?</span>' : ''}<b>${long ? 'Open question from ' : ''}${esc(e.from)}${question && !long ? ' asks' : ''}</b>${aside}<time>${when}</time></p>`
+function wordsOn(e, r, { question, speaker, width, max, big }) {
+  const when = ago(e.t), place = speaker ? null : placeOf(e.from), doubt = unproven(e), elsewhere = !doubt && place && !same(place, r.room) ? `now in #${place}` : '';
+  const aside = doubt ? '<span class="doubt">not verified</span>' : elsewhere ? `<span class="now">${esc(elsewhere)}</span>` : '';
+  // "Open question from" is written out only where everything beside it fits
+  // too, and where even "asks" does not, the question mark says it.
+  const long = question && ((19 + e.from.length) * 7.8 + (when.length + elsewhere.length) * 7.4 + 46 + (elsewhere ? 10 : 0) + (doubt ? 100 : 0)) * big < width - 42;
+  const asks = question && !long ? ((5 + e.from.length) * 7.8 + when.length * 7.4 + 46) * big < width - 42 ? ' asks' : '<span class="sr"> asks</span>' : '';
+  return `<p class="by">${question ? '<span class="q" aria-hidden="true">?</span>' : ''}<b>${long ? 'Open question from ' : ''}${esc(e.from)}${asks}</b>${aside}<time>${when}</time></p>`
     + `<p class="say">${esc(brief(e, max))}</p><i class="point"></i>`;
 }
 

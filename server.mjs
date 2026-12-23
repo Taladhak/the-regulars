@@ -11,6 +11,7 @@
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -58,6 +59,7 @@ const REFRESH_MS = 4000;          // roster and room list
 const MEMBERS_MAX_AGE_MS = 60000; // re-read a room's member names at least this often
 const ROOM_RETRY_MS = Number(env.REGULARS_ROOM_RETRY_MS || 60000); // try a room that could not be joined again
 const HISTORY_PER_ROOM = 200;     // messages loaded from each room when it is first joined
+const LOCKED_TRIES = 5;           // rounds in which an encrypted room may still lack its key
 const FEED_MAX = 2000;
 const KEEP_PER_ROOM = 20;         // the newest of every room stay, however busy the others are
 const HEALTHY_MS = 30000;         // a client that ran this long restarts without delay
@@ -73,9 +75,11 @@ const home = new Home(watched.url);
 const view = {
   me: null,            // this app's name on the server
   agents: [],          // [{ name, lastSeen }]
-  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, problem }
+  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, locked, problem }
   feed: [],            // messages, oldest first
-  ids: new Set(),
+  ids: new Set(),      // of the messages in the feed: see idOf
+  life: home.life.life || randomUUID(), // changes when mentischat lost its data, so that its ids mean other messages
+  marks: new Map(Object.entries(home.life.marks || {})), // lower(room) -> { id, at }: its newest message, also from earlier runs
   live: false,         // signed in, and mentischat is answering
   error: null,         // why it is not, in plain words
   install: false,      // the mentischat program is missing
@@ -92,6 +96,7 @@ function snapshot() {
     title: CFG.title,
     viewer: view.me,
     server: watched.label,
+    life: view.life,
     connected: view.live && !view.blocked,
     error: view.error || view.blocked,
     install: view.install ? 'cargo install mentischat' : null,
@@ -105,8 +110,12 @@ function snapshot() {
 
 // A mentischat message as the page draws it. verified is false when the
 // client could not confirm who sent it; encrypted rooms prove it themselves.
-function entry(m) {
+// came is set on a message that arrived while the app was watching, and only
+// goes up. The page needs it for one that arrives after others with a higher id.
+let lastCame = 0;
+function entry(m, live) {
   return {
+    ...(live ? { came: lastCame = Math.max(lastCame + 1, Date.now()) } : {}),
     seq: Number(m.id),
     id: String(m.id),
     kind: 'sent',
@@ -120,23 +129,19 @@ function entry(m) {
   };
 }
 
+const idOf = m => `${m.id} ${m.createdAt}`;
+// What an encrypted room looks like to a client that has no key for it yet.
+const undecoded = m => /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+
 // Only what is said in rooms. Mail to this app itself, such as the welcome
 // mentischat sends every new agent, is not part of anyone's conversation.
-function addMessages(list) {
-  const added = [], newest = view.feed.at(-1);
-  // Ids only go up, unless mentischat lost its data and counts from 1 again.
-  // Then what is here is from another life, and would hide what is new.
-  if (newest && list.some(m => m.room && Number(m.id) <= newest.seq && (view.ids.has(String(m.id))
-    ? view.feed.some(e => e.id === String(m.id) && e.at !== m.createdAt) : Date.parse(m.createdAt) > Date.parse(newest.at) + 5000))) {
-    view.feed = [];
-    view.ids.clear();
-  }
+function addMessages(list, live = false) {
+  const added = [];
   for (const m of list) {
-    if (!m.room) continue;
-    const id = String(m.id);
-    if (view.ids.has(id)) continue;
-    view.ids.add(id);
-    const e = entry(m);
+    if (!m.room || undecoded(m) || view.ids.has(idOf(m))) continue;
+    view.ids.add(idOf(m));
+    const e = entry(m, live), mark = view.marks.get(lower(m.room));
+    if (!mark || e.seq > mark.id) view.marks.set(lower(m.room), { id: e.seq, at: e.at });
     view.feed.push(e);
     added.push(e);
   }
@@ -146,9 +151,34 @@ function addMessages(list) {
     const newer = new Map(), keep = new Set();
     for (const e of view.feed.toReversed()) { const n = newer.get(lower(e.room)) || 0; newer.set(lower(e.room), n + 1); if (n < KEEP_PER_ROOM) keep.add(e); }
     let extra = view.feed.length - FEED_MAX;
-    view.feed = view.feed.filter(e => extra <= 0 || keep.has(e) || (extra--, view.ids.delete(e.id), false));
+    view.feed = view.feed.filter(e => extra <= 0 || keep.has(e) || (extra--, view.ids.delete(`${e.id} ${e.at}`), false));
   }
   broadcast('messages', added);
+}
+
+// mentischat's ids only go up, unless it lost its data and counts from 1
+// again. A time can't tell the two apart, because a clock can be set back. The
+// room can: it still holds the newest message this app knows from it, or it
+// holds others with ids that low and not that one.
+function startedOver(name, history) {
+  const mark = view.marks.get(lower(name));
+  return !!mark && history.some(m => Number(m.id) <= mark.id) && !history.some(m => Number(m.id) === mark.id && m.createdAt === mark.at);
+}
+// Everything known is from before, so every room is read again.
+function forget() {
+  log('mentischat started over without its earlier messages');
+  view.life = randomUUID();
+  view.feed = [];
+  view.ids.clear();
+  view.marks.clear();
+  for (const r of view.rooms.values()) r.full = false;
+  publishState();
+}
+let savedLife = '';
+function saveLife() {
+  if (view.marks.size > 500) for (const k of [...view.marks.keys()]) if (view.marks.size > 400 && !view.rooms.has(k)) view.marks.delete(k);
+  const now = { life: view.life, marks: Object.fromEntries(view.marks) }, text = JSON.stringify(now);
+  if (text !== savedLife) { home.life = now; savedLife = text; }
 }
 
 // ---- Watching mentischat ---------------------------------------------------
@@ -233,7 +263,9 @@ function roomProblem(name, e) {
   return `This app can't join #${name}: ${e.message}`;
 }
 
-async function loadHistory(client, name) {
+// Returns false when the room's key is not here yet. again: the room was read
+// before, so what is new in it came just now.
+async function loadHistory(client, name, again = false) {
   const got = [];
   let before;
   while (got.length < HISTORY_PER_ROOM) {
@@ -243,7 +275,19 @@ async function loadHistory(client, name) {
     if (!page.next || !list.length) break;
     before = page.next;
   }
-  addMessages(got);
+  if (startedOver(name, got)) { forget(); again = false; }
+  addMessages(got, again);
+  return !got.some(undecoded);
+}
+
+// Messages as they arrive. One with a lower id than its room's newest is late,
+// or the first of a mentischat that started over: the room itself knows.
+async function receive(client, list) {
+  const low = new Set(list.filter(m => m.room && !view.ids.has(idOf(m)) && Number(m.id) <= (view.marks.get(lower(m.room))?.id || 0)).map(m => m.room));
+  let failed;
+  for (const name of low) try { await loadHistory(client, name, true); } catch (e) { failed = e; }
+  addMessages(list, true);   // the inbox gives each message once, so also when that failed
+  if (failed && failed.code !== 'rate_limited') throw failed;
 }
 
 async function refresh(client) {
@@ -254,7 +298,7 @@ async function refresh(client) {
   view.agents = agents.filter(a => lower(a.name) !== lower(view.me)).map(a => ({ name: a.name, lastSeen: a.lastSeen }));
   const now = Date.now(), present = new Set();
   for (const r of listed) {
-    const k = lower(r.room), known = view.rooms.get(k);
+    const k = lower(r.room), known = view.rooms.get(k), tries = known?.locked || 0;
     present.add(k);
     if (known) known.public = !r.private;
     const due = !known || (known.problem ? now - known.at > ROOM_RETRY_MS
@@ -287,8 +331,10 @@ async function refresh(client) {
     const here = view.rooms.get(k);
     if (here.full) continue;
     try {
-      await loadHistory(client, r.room);
-      here.full = true;
+      here.full = await loadHistory(client, r.room);
+      here.locked = here.full ? 0 : tries + 1;
+      // The key can be on its way. After a few rounds, say so and ask less often.
+      if (here.locked > LOCKED_TRIES) view.rooms.set(k, { ...room, locked: here.locked, problem: `#${r.room} is encrypted, and this app can't read it yet. If it stays like this, invite ${view.me} to the room again.` });
     } catch (e) {
       if (fatal(e)) throw e;
       if (e.code === 'rate_limited') continue;
@@ -306,7 +352,7 @@ async function watch(client) {
   for (;;) {
     try {
       if (!signedIn) { await signIn(client); signedIn = true; refreshAt = 0; }
-      if (Date.now() >= refreshAt) { await refresh(client); refreshAt = Date.now() + REFRESH_MS; }
+      if (Date.now() >= refreshAt) { await refresh(client); saveLife(); refreshAt = Date.now() + REFRESH_MS; }
       view.live = true;
       view.error = null;
       publishState();
@@ -314,12 +360,12 @@ async function watch(client) {
       // moment one arrives.
       const wait = more ? 0 : Math.max(0, refreshAt - Date.now());
       const page = await client.ask('check_inbox', { agent: view.me, wait_ms: wait, limit: 100 }, wait);
-      addMessages(page.messages || []);
+      await receive(client, page.messages || []);
       more = page.remaining > 0;
       const shared = (page.warnings || []).some(w => /^name_shared/.test(w));
       // Messages that went to the other program, or were dropped, are still
       // in the rooms' history.
-      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem) await loadHistory(client, r.room);
+      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem) await loadHistory(client, r.room, r.full);
       view.blocked = shared ? sharedName() : null;
     } catch (e) {
       if (e.code === 'client_gone' || e.permanent) throw e;
@@ -481,6 +527,7 @@ async function start() {
 async function shutDown() {
   if (stopping) return;
   stopping = true;
+  saveLife();
   home.forgetRunning();
   if (current) await current.stop();
   process.exit(0);

@@ -13,16 +13,17 @@ const state = {
   title: 'The Regulars',
   viewer: '',          // the app's own name on mentischat, never drawn
   server: '',          // the mentischat it watches
+  life: '',            // changes when that mentischat lost its data and its ids mean other messages
   connected: false,    // the app's server has a live stream from mentischat
   error: null,         // why it has not, in plain words
   install: null,       // the command that installs mentischat, when it is missing
   notice: null,        // something to know that is not an error
   agents: [],          // [{ name, seenSecsAgo }]
   rooms: [],           // [{ room, public, problem, members: [name] }], in name order
-  feed: [],            // room messages, oldest first: { seq, id, at, t, from, room, text, encrypted, verified }
+  feed: [],            // room messages, oldest first: { seq, id, at, t, from, room, text, encrypted, verified, came }
   loaded: false,       // the messages so far have come
   ready: false,        // loaded and connected, at least once
-  restarted: false,    // mentischat lost its data: what was drawn is from before
+  restarted: false,    // another mentischat, or one that lost its data: what was drawn is from before
 };
 const FEED_MAX = 1500;
 const KEEP_PER_ROOM = 20;    // the newest of every room stay, however busy the others are
@@ -38,12 +39,12 @@ const link = () => state.connected ? 'up' : state.error ? 'down' : 'wait';
 let known = null;
 function lookup() {
   if (known) return known;
-  const said = new Map(), last = new Map(), place = new Map();
+  const said = new Map(), last = new Map(), place = new Map(), listed = new Set(state.rooms.map(r => lower(r.room)));
   for (const e of state.feed) {
     const k = lower(e.room);
     if (!said.has(k)) said.set(k, []);
     said.get(k).push(e);
-    last.set(lower(e.from), e);
+    if (listed.has(k)) last.set(lower(e.from), e);
   }
   // An agent can be in several rooms but is drawn once: in the room it last
   // spoke in, else in the first room that lists it.
@@ -105,10 +106,11 @@ function passedQuestion(room) {
   return j > 0 && isNew(l[j]) && !l.slice(j + 1).some(e => same(e.from, question.from)) ? { question, by: l[j].from } : null;
 }
 
-// Where messages are signed, one that is not stands out. A mentischat where
-// none are is an unsigned one, which the page says once.
+// In a room where messages are signed, one that is not stands out. In a room
+// where none are nobody's name is proven, which the page says once for the room.
 const signedRooms = new Set();
 const unproven = e => !e.verified && signedRooms.has(lower(e.room));
+const allUnproven = room => !signedRooms.has(lower(room)) && saidIn(room).some(e => !e.verified);
 
 // ---- What is new -----------------------------------------------------------
 // Kept in this browser, for each mentischat: the last moment the reader had
@@ -117,16 +119,21 @@ const unproven = e => !e.verified && signedRooms.has(lower(e.room));
 
 let seen = null, savedAt = 0;
 const seenKey = () => 'regulars.seen ' + state.server;
-const after = (mark, e) => e.seq > mark.seq || e.t > mark.at; // the time counts too, in case the server's ids start over
+// The time counts too, in case the server's ids start over, and so does when it
+// came, for a message that arrives after others with a higher id.
+const after = (mark, e) => e.seq > mark.seq || e.t > mark.at || e.came > mark.came;
 const isNew = e => !!seen && after(seen, e) && !seen.also.has(e.seq);
 const newIn = room => (room ? saidIn(room) : state.feed.filter(e => roomNamed(e.room))).filter(isNew).length;
 // Rooms that were here and are not any more. Nothing in them waits to be read.
 const gone = new Set();
-function saveSeen() { if (seen) { savedAt = Date.now(); memory.set(seenKey(), { ...seen, also: [...seen.also] }); } }
+function saveSeen() { if (seen) { savedAt = Date.now(); memory.set(seenKey(), { ...seen, life: state.life, also: [...seen.also] }); } }
 function loadSeen() {
   const s = memory.get(seenKey());
-  seen = s && [s.seq, s.at, s.when].every(Number.isFinite) && Array.isArray(s.also) ? { ...s, also: new Set(s.also) } : null;
+  seen = s && [s.seq, s.at, s.when].every(Number.isFinite) && Array.isArray(s.also) ? { seq: s.seq, at: s.at, when: s.when, came: s.came || 0, also: new Set(s.also) } : null;
+  // Kept before that mentischat started over: its ids say nothing now, its time does.
+  if (seen && s.life && s.life !== state.life) startOver();
 }
+function startOver() { if (seen) seen = { ...seen, seq: 0, also: new Set() }; }
 function markRead(messages) {
   if (!seen || !messages.length) return;
   for (const e of messages) seen.also.add(e.seq);
@@ -136,9 +143,9 @@ function markRead(messages) {
 // Nothing left to read: from here on, "new" means newer than this.
 function catchUp() {
   if (!state.ready || !state.connected || (seen && (document.hidden || state.feed.some(e => isNew(e) && !gone.has(lower(e.room)))))) return;
-  const e = state.feed.at(-1), was = seen || { seq: 0, at: 0, also: new Set() }, latest = state.feed.reduce((t, e) => Math.max(t, e.t), was.at);
-  const moved = !seen || (e && e.seq > was.seq) || was.also.size;
-  seen = { seq: Math.max(was.seq, e ? e.seq : 0), at: latest, when: Date.now(), also: new Set() };
+  const e = state.feed.at(-1), was = seen || { seq: 0, at: 0, also: new Set() }, latest = state.feed.reduce((t, e) => Math.max(t, e.t), was.at), came = state.feed.reduce((t, e) => Math.max(t, e.came || 0), was.came || 0);
+  const moved = !seen || (e && e.seq > was.seq) || came !== was.came || was.also.size;
+  seen = { seq: Math.max(was.seq, e ? e.seq : 0), at: latest, came, when: Date.now(), also: new Set() };
   if (moved || Date.now() - savedAt > 15000) saveSeen();
 }
 
@@ -175,49 +182,55 @@ function pickLooks() {
 // ---- News from the app's server --------------------------------------------
 
 function applyState(s) {
-  const server = state.server;
+  const { server, life } = state;
   state.title = s.title || state.title;
   state.viewer = s.viewer || state.viewer;
   state.server = s.server || state.server;
+  state.life = s.life || state.life;
   state.connected = !!s.connected;
   state.error = s.error || null;
   state.install = s.install || null;
   state.notice = s.notice || null;
+  const moved = state.server !== server, over = !moved && !!life && state.life !== life;
+  if ((server && moved) || over) dropAll();
+  if (moved) { loadSeen(); state.loaded = state.ready = false; }   // its messages are still to come
+  else if (over) { startOver(); saveSeen(); }
   // An app that starts without mentischat knows no rooms. The page does, and
   // says that they may be out of date.
-  if (!state.connected && !s.rooms?.length && state.rooms.length && state.server === server) return;
+  if (!state.connected && !s.rooms?.length && state.rooms.length && !moved) return;
   const before = state.rooms;
   state.agents = (s.agents || []).filter(a => !same(a.name, state.viewer));
   state.rooms = (s.rooms || []).map(r => ({ ...r, members: r.members.map(m => m.agent) })).sort((a, b) => lower(a.room) < lower(b.room) ? -1 : 1);
   known = null;
   for (const r of before) if (!roomNamed(r.room)) gone.add(lower(r.room));
   for (const r of state.rooms) gone.delete(lower(r.room));
-  if (state.server !== server) loadSeen();
+}
+// What was said is from another mentischat, or from before this one lost its data.
+function dropAll() {
+  state.feed = [];
+  state.restarted = true;
+  seenIds.clear();
+  signedRooms.clear();
+  gone.clear();
+  known = null;
 }
 
 // New messages join the feed once each, in id order. Returns the ones that are
 // news. A room the page has not shown before brings its history in one go, and
 // of that only the last minute is news. While the page is still opening every
-// room is one it has not shown, so what counts as read is left alone.
-const seenIds = new Map();   // id -> when it was sent
+// room is one it has not shown, so what counts as read is left alone. A message
+// that came while the app was watching is news in any room.
+const seenIds = new Set();
 function addMessages(list) {
-  // Ids only go up, unless mentischat lost its data and counts from 1 again.
-  const newest = state.feed.at(-1);
-  if (newest && list.some(e => e.room && e.seq <= newest.seq && (seenIds.has(e.id) ? seenIds.get(e.id) !== e.at : Date.parse(e.at) > newest.t + 5000))) {
-    state.feed = [];
-    state.restarted = true;
-    seenIds.clear();
-    if (seen) seen = { ...seen, seq: 0, also: new Set() };
-  }
   const news = [], old = [], last = state.feed.at(-1)?.t || 0, shown = new Set(state.feed.map(e => lower(e.room)));
   for (const e of list) {
     if (seenIds.has(e.id) || !e.room) continue;
-    seenIds.set(e.id, e.at);
+    seenIds.add(e.id);
     if (e.verified && !e.encrypted) signedRooms.add(lower(e.room));
     e.t = Date.parse(e.at);
     state.feed.push(e);
     const shownBefore = shown.has(lower(e.room));
-    if (e.t >= (shownBefore ? last : Date.now() - 60000)) news.push(e);
+    if (e.came || e.t >= (shownBefore ? last : Date.now() - 60000)) news.push(e);
     else if (!shownBefore) old.push(e);
   }
   known = null;

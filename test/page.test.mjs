@@ -81,7 +81,8 @@ const counts = `[$('#n-new').hidden ? 0 : Number($('#n-new').textContent.match(/
 const walkers = `[...folk.values()].filter(f => f.walk).map(f => f.name)`;
 
 // A page fed by hand: `news` in the page brings a roster, rooms or messages,
-// the way the app's server does. Nothing else arrives.
+// the way the app's server does. Nothing else arrives. A message is [id, from,
+// room, text, minutes ago, anything else about it].
 async function handFed(t, env = {}) {
   const s = await scene(t);
   const { file } = await s.fakeClient({ register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }] }, list_rooms: { rooms: [] }, check_inbox: { messages: [], remaining: 0 }, history: { messages: [] } });
@@ -89,11 +90,12 @@ async function handFed(t, env = {}) {
   await waitFor('the page', () => p.js('state.ready'));
   p.setUp = () => p.js(`
     window.roster = names => names.map(name => ({ name, seenSecsAgo: 5 }));
+    window.life = state.life;
     window.news = (rooms, messages = [], agents) => {
       const names = agents || [...new Set(Object.values(rooms).flat())];
-      applyState({ connected: true, viewer: 'Viewer', server: state.server, agents: roster(names), rooms: Object.entries(rooms).map(([room, m]) => ({ room, public: true, problem: null, members: m.map(agent => ({ agent })) })) });
+      applyState({ connected: true, viewer: 'Viewer', server: state.server, life, agents: roster(names), rooms: Object.entries(rooms).map(([room, m]) => ({ room, public: true, problem: null, members: m.map(agent => ({ agent })) })) });
       update();
-      if (messages.length) update(addMessages(messages.map(([seq, from, room, text, minutesAgo = 0]) => ({ seq, id: String(seq), at: new Date(Date.now() - minutesAgo * 60000).toISOString(), from, room, text, verified: true, encrypted: false }))));
+      if (messages.length) update(addMessages(messages.map(([seq, from, room, text, minutesAgo = 0, more]) => ({ ...more, seq, id: String(seq), at: new Date(Date.now() - minutesAgo * 60000).toISOString(), from, room, text, verified: true, encrypted: false }))));
     }; 0`);
   await p.setUp();
   return p;
@@ -516,8 +518,133 @@ describe('the page', real, () => {
     await p.js(`news({ lab: ['Bo'] }, [[7, 'Bo', 'lab', 'from before', 5], [8, 'Bo', 'lab', 'also from before', 4]]); markRead(state.feed); openRoom('lab')`);
     await p.js(`applyState({ connected: false, viewer: 'Viewer', server: state.server, error: 'It is down', agents: [], rooms: [] }); update()`);
     assert.deepEqual(await p.js(`[state.rooms.length, view.open, !$('#trouble').hidden, $$('#talk .msg').length]`), [1, 'lab', true, 2]);
-    await p.js(`news({ lab: ['Bo'] }, [[1, 'Bo', 'lab', 'a new start']])`);
+    await p.js(`life = 'two'; news({ lab: ['Bo'] }, [[1, 'Bo', 'lab', 'a new start']])`);
     assert.deepEqual(await p.js(`[state.feed.map(e => e.text), $$('#talk .copy').map(e => e.textContent), $('.room[data-room=lab] .say').textContent]`), [['a new start'], ['a new start'], 'a new start']);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('shows nothing from the server it watched before', async t => {
+    // The same page, while the app behind it is started again for another mentischat.
+    const s = await scene(t), other = await scene(t), at = new Date(Date.now() - 6e5).toISOString();
+    const start = async (s, n, messages, port) => {
+      const { file } = await s.fakeClient({
+        register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Ada', lastSeen: at }] }, check_inbox: { messages: [], remaining: 0 }, join_room: { members: ['Ada', 'Viewer'] },
+        list_rooms: { rooms: [{ room: 'desk', private: false, members: 2, joined: true }] }, history: { messages },
+      });
+      return s.app({ url: `http://127.0.0.1:${n}` }, { port, env: { MENTISCHAT_BIN: file } });
+    };
+    const a = await start(s, 1, [{ id: '20', createdAt: at, from: 'Ada', room: 'desk', body: 'only on the first', verified: true }]), p = await open(s, a.url);
+    await waitFor('the first', () => p.js(`state.ready && lastIn('desk')?.text === 'only on the first'`));
+    await p.press('.room[data-room=desk]');
+    await s.stop(a.child);
+    await start(other, 2, [], a.port);
+    await waitFor('the second', () => p.js(`state.ready && state.connected && state.server === '127.0.0.1:2'`));
+    assert.deepEqual(await p.js(`[state.feed.length, signedRooms.size, talk.innerText.trim(), $('.room[data-room=desk] .table').innerText.trim()]`), [0, 0, 'Nothing said here yet.', 'Nothing said here yet']);
+    await p.press('#back');
+    await p.press('.room[data-room=desk]');
+    assert.doesNotMatch(await p.js(`document.body.innerText`), /only on the first/);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('a message that arrives late is new, also after a reload, until it is read', async t => {
+    const p = await handFed(t), rooms = `{ books: ['Ada'], shop: ['Bo'] }`;
+    await p.js(`news(${rooms}, [[3, 'Ada', 'books', 'early', 9], [5, 'Ada', 'books', 'later', 1, { came: 100 }]]); markRead(state.feed); update()`);
+    assert.deepEqual(await p.js(`[${counts}, seen.seq, seen.came]`), [[0, {}], 5, 100], 'all is read');
+    // One with a lower id than what was read, and the first one in a room that was empty.
+    await p.js(`news(${rooms}, [[4, 'Ada', 'books', 'in between', 5, { came: 101 }]]); news(${rooms}, [[6, 'Bo', 'shop', 'the first here', 5, { came: 102 }]])`);
+    assert.deepEqual(await p.js(counts), [2, { books: '1 new', shop: '1 new' }]);
+    // The same feed again, as after a reload.
+    const feed = await p.js(`JSON.stringify(state.feed)`);
+    await p.reload();
+    await p.setUp();
+    await p.js(`state.ready = false; news(${rooms}); update(addMessages(${feed}))`);
+    assert.deepEqual(await p.js(counts), [2, { books: '1 new', shop: '1 new' }], 'after a reload');
+    await p.js(`openRoom('books')`);
+    await waitFor('one to be read', async () => (await p.js(counts))[0] === 1);
+    await p.js(`openRoom('shop')`);
+    await waitFor('the other', async () => (await p.js(counts))[0] === 0);
+    assert.equal(await p.js(`seen.came`), 102);
+    await p.js(`update()`);
+    assert.deepEqual(await p.js(counts), [0, {}], 'and it stays read');
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('a very long message is read once its real end was on the screen', async t => {
+    const p = await handFed(t), end = `new Promise(r => { talk.scrollTop = 1e7; setTimeout(r, 150); })`;
+    await p.js(`news({ den: ['Ada'] }, [[1, 'Ada', 'den', 'first', 60]])`);
+    await p.js(`news({ den: ['Ada'] }, [[2, 'Ada', 'den', 'some words of a long story '.repeat(400) + 'THE END']]); openRoom('den')`);
+    await p.js(end);
+    assert.deepEqual(await p.js(`[newIn('den'), talk.innerText.includes('THE END'), !!$('.more')]`), [1, false, true]);
+    await p.press('.more');
+    assert.equal(await p.js(`newIn('den')`), 1, 'its end is still below');
+    await p.js(end);
+    assert.deepEqual(await p.js(`[newIn('den'), talk.innerText.includes('THE END')]`), [0, true]);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('says in each room without signatures that names are unproven, beside rooms that have them', async t => {
+    const s = await scene(t), m = await s.mentischat({ unsigned: true });
+    await m.plain('POST', '/agents', { agent: 'Fern' });
+    await m.plain('POST', '/rooms', { agent: 'Fern', room: 'garden' });
+    const ash = await s.agent(m, 'Ash');
+    await ash.tool('create_room', { room: 'studio' });
+    const a = await s.app(m);
+    await waitFor('both rooms', async () => (await a.state()).rooms.filter(r => !r.problem).length === 2);
+    await ash.say('studio', 'signed');
+    await m.plain('POST', '/messages', { from: 'Fern', room: 'garden', body: 'not signed' });
+    await waitFor('both messages', async () => await a.has('signed') && await a.has('not signed'));
+    const p = await open(s, a.url), note = /Messages here aren't signed, so names aren't proven\.$/;
+    await waitFor('the page', () => p.js(`state.ready && state.feed.length === 2`));
+    await p.js(`openRoom('garden')`);
+    assert.match(await p.js(`$('#who').textContent`), note);
+    await p.js(`openRoom('studio')`);
+    assert.doesNotMatch(await p.js(`$('#who').textContent`), note);
+    // The first signed message in a room marks the ones that are not, also those already listed.
+    await p.js(`openRoom('garden'); update(addMessages([{ seq: 99, id: '99', from: 'Ash', room: 'garden', text: 'proven', at: new Date().toISOString(), verified: true }]))`);
+    assert.deepEqual(await p.js(`$$('.msg').map(x => !!x.querySelector('.warn'))`), [true, false]);
+    assert.doesNotMatch(await p.js(`$('#who').textContent`), note);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('names the one who asks in full, also when they are in another room now', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ blog: ['Duet'], naming: ['Sales', 'Coordinator'], outreaches: ['Sales', 'DOOM'], regulars: ['Red'], sales: ['Coordinator'] }, [[1, 'Sales', 'outreaches', 'Waiting for your reply. Please check the rest.', 200], [2, 'Coordinator', 'sales', 'Waiting for your reply. And this?', 200], [3, 'Sales', 'naming', 'Done.', 10], [4, 'Coordinator', 'naming', 'Done.', 9]])`);
+    const cut = `$$('.table.ask .by b').filter(b => b.offsetWidth && b.scrollWidth > b.clientWidth).map(b => b.textContent)`, seen = new Set();
+    for (const [w, h] of [...SIZES, [1366, 768], [1024, 768], [390, 844], [320, 568]]) {
+      await p.size(w, h);
+      assert.deepEqual(await p.js(cut), [], `${w}x${h}`);
+      for (const text of await p.js(`$$('.table.ask .by b').map(b => b.textContent)`)) seen.add(text);
+    }
+    assert.ok(seen.has('Open question from Sales') && seen.has('Sales asks'), 'long where it fits, short where it does not');
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('keeps room for the messages, and the way back, when many names are shown', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ den: Array.from({ length: 40 }, (_, i) => 'LongParticipantName' + i) }, [[1, 'LongParticipantName1', 'den', 'hello', 5]]); openRoom('den')`);
+    for (const [w, h] of [[390, 844], [375, 667], [320, 568], [740, 360], [1440, 900], [1280, 720]]) {
+      await p.size(w, h);
+      if (await p.js(`$('#all').hidden`)) continue;
+      await p.press('#all');
+      const r = await p.js(`({ all: $('#all').getBoundingClientRect().bottom <= innerHeight, back: $('#back').getBoundingClientRect().bottom <= innerHeight, words: talk.clientHeight, scrolls: $('#who').scrollHeight > $('#who').clientHeight, page: document.documentElement.scrollHeight <= innerHeight })`);
+      assert.ok(r.all && r.back && r.page && r.words >= 100, `${w}x${h}: ${JSON.stringify(r)}`);
+      await p.js(`$('#who').scrollTop = 1e6`);
+      assert.ok(await p.js(`$('#who').scrollTop + $('#who').clientHeight >= $('#who').scrollHeight - 2`), 'the last name can be reached');
+      await p.press('#all');
+      assert.equal(await p.js(`$('#who').classList.contains('all')`), false);
+    }
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('ends a walk when the computer is set to less motion', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ den: ['Ada'], lab: ['Bo'] }, [[1, 'Ada', 'den', 'hi', 5], [2, 'Bo', 'lab', 'hi', 5]])`);
+    await sleep(500);
+    await p.js(`news({ den: ['Ada'], lab: ['Bo', 'Ada'] }, [[3, 'Ada', 'lab', 'coming over']])`);
+    assert.deepEqual(await p.js(walkers), ['Ada']);
+    await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await sleep(100);
+    assert.deepEqual(await p.js(`[calm.matches, ${walkers}, ${people('lab')}]`), [true, [], ['Ada', 'Bo']]);
     assert.deepEqual(p.errors, []);
   });
 
