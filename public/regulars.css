@@ -35,12 +35,12 @@ h1:not(.plain) #name { position: absolute; width: 1px; height: 1px; overflow: hi
 h1.plain { flex: 0 1 auto; align-self: center; min-width: 60px; font-size: 24px; line-height: 1.2; }
 h1.plain #name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 h1.plain svg { display: none; }
-#news { display: flex; align-items: center; gap: 18px; min-width: 0; white-space: nowrap; }
-#news button { min-height: 44px; font-weight: 600; text-decoration: underline 2px var(--line); text-underline-offset: 5px; }
+#news { flex: none; display: flex; align-items: center; gap: 18px; white-space: nowrap; }
+#news button { min-width: 44px; min-height: 44px; font-weight: 600; text-decoration: underline 2px var(--line); text-underline-offset: 5px; }
 #news button:hover { text-decoration-color: currentColor; }
 #news #n-ask { text-decoration-color: var(--ask); text-decoration-thickness: 4px; }
 #lobby { display: flex; align-items: flex-end; align-self: stretch; gap: 10px; min-width: 0; margin-left: auto; overflow: hidden; color: var(--ink2); font-size: 14px; white-space: nowrap; }
-#lobby p { align-self: center; }
+#lobby p { align-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #lobby canvas { flex: none; margin-bottom: -8px; }
 #tools { flex: none; display: flex; align-items: center; gap: 6px; }
 #tools > button, #look button { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px; color: var(--ink2); }
@@ -69,7 +69,7 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 #floor { flex: 1; position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden auto; outline: 0; scrollbar-width: thin; }
 #plan { flex: 1 0 auto; position: relative; overflow-x: clip; }
 .lost #plan { filter: saturate(.35); }
-#empty { position: absolute; inset: 0; display: grid; place-content: center; padding: 30px; color: #fff; font-size: 18px; text-align: center; overflow-wrap: anywhere; }
+#empty { position: absolute; inset: 0; display: grid; place-content: center; padding: 30px; color: #fff; font-size: 18px; text-align: center; overflow-wrap: anywhere; pointer-events: none; }
 
 /* A sign with the room's name, then one picture of the place (places.js), then
    the table and the people. rooms.js sets --band, --sign, --wood, --wood-dark. */
@@ -123,6 +123,7 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .room > .q { display: none; }
 .mini.asks > .q { position: absolute; right: 7px; top: 39px; z-index: 7; display: grid; width: 20px; height: 20px; font-size: 14px; }
 .solo .sign, .solo .hit { display: none; }
+.solo.asks > .q { top: 8px; }
 
 /* An agent. Those in front of the table stand on the near side of it. */
 .one { position: absolute; left: 0; top: 0; z-index: 3; pointer-events: none; }
@@ -138,10 +139,12 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .front .name { align-items: flex-start; }
 .name b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: inherit; }
 .name span { display: flex; align-items: baseline; justify-content: center; gap: 6px; max-width: 100%; padding: 1px 6px 3px; border-radius: 5px; background: var(--tag); color: var(--tag-ink); overflow-wrap: anywhere; }
+.name .tight { padding: 1px 3px 3px; font-size: 13px; letter-spacing: -.01em; }
 .name .two { flex-direction: column; align-items: center; gap: 1px; }
 .name small { flex: none; font: 500 13px/1.1 var(--text); opacity: .85; white-space: nowrap; }
 .speaks .name span { background: var(--tag-ink); box-shadow: 0 0 0 2px var(--tag); color: var(--tag); }
 .one.huge .name { font-size: 20px; }
+.one.huge .name .tight { font-size: 17px; }
 .one.huge .name small { font-size: 17px; }
 
 /* ---- Reading: the room comes closer, the others wait below it ---- */
@@ -151,6 +154,8 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 #read > header div { flex: 1; min-width: 0; }
 #read h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); font-size: 26px; line-height: 1.1; text-overflow: ellipsis; white-space: nowrap; }
 #who { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; color: var(--ink2); font-size: 15px; line-height: 1.35; text-wrap: pretty; }
+#who.all { display: block; }
+#all { min-height: 28px; color: var(--link); font-size: 14px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 #back, #down, #next, #earlier { min-height: 44px; padding: 0 16px; border-radius: 10px; background: var(--soft); font-weight: 600; white-space: nowrap; }
 #back:hover, #next:hover, #earlier:hover { background: var(--line); }
 #read > footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 64px; padding: 0 20px; border-top: 1px solid var(--line); }
@@ -175,8 +180,11 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .copy.dim { color: var(--ink2); }
 .copy .more { display: block; min-height: 40px; margin-top: 12px; padding: 0 14px; border-radius: 10px; background: var(--soft); font-size: 15px; font-weight: 600; }
 .copy .more:hover { background: var(--line); }
-.item { display: grid; grid-template-columns: 1.8em 1fr; margin: 3px 0; }
-.item span { color: var(--ink2); font-variant-numeric: tabular-nums; }
+.item { display: grid; grid-template-columns: 1.8em minmax(0, 1fr); margin: 3px 0; }
+.item > :first-child { color: var(--ink2); font-variant-numeric: tabular-nums; }
+.copy code, .copy pre { border-radius: 5px; background: var(--soft); font: .88em/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.copy code { padding: 1px 5px 2px; }
+.copy pre { margin: 12px 0; padding: 11px 14px 12px; overflow-x: auto; white-space: pre; overflow-wrap: normal; scrollbar-width: thin; }
 .none { margin-top: 22px; color: var(--ink2); }
 .flag { display: flex; align-items: center; gap: 9px; width: fit-content; margin: 0 0 8px 46px; padding: 7px 12px; border-radius: 8px; background: var(--ask); color: var(--ask-ink); font-size: 14.5px; font-weight: 600; }
 .flag.past { background: var(--soft); color: var(--ink); }
@@ -189,12 +197,14 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 
 @media (max-width: 1180px) {
   #hall { gap: 18px; }
-  #lobby p { display: none; }
+  #lobby p, #lobby canvas:nth-of-type(n + 4) { display: none; }
+}
+@media (max-width: 1000px) {
+  #lobby { display: none; }
+  #tools { margin-left: auto; }
 }
 @media (max-width: 900px) {
   #hall { gap: 14px; padding: 0 12px; }
-  #lobby { display: none; }
-  #tools { margin-left: auto; }
   #help summary { padding: 0; }
   #help .long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #help .short { display: block; }
@@ -220,13 +230,14 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
   h1.plain { font-size: 19px; }
   #news { gap: 14px; font-size: 15px; }
   #helpbody { top: 64px; }
-  .wide { display: none; }
+  .wide { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 @media (max-width: 560px) {
   #tools { gap: 0; }
-  #tools > button, #look button { width: 40px; }
   #help { flex: none; align-self: center; margin-bottom: 6px; }
   #help summary, #help summary:hover { background: none; color: #fff; }
+  #help summary:focus-visible { outline-color: #fff; }
+  .copyable button { min-height: 44px; }
   #help .long { position: static; width: auto; height: auto; clip-path: none; text-decoration-color: currentColor; }
   #help .short, .reading #help { display: none; }
   #look button:not([aria-pressed=true]) { display: none; }

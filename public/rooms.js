@@ -43,7 +43,7 @@ function rowsOf(n, width) {
 }
 // The least height a room needs to show its table and its people.
 function heightFor(room, wide) {
-  if (roomNamed(room).problem) return 150;
+  if (roomNamed(room).problem) return wide || floor.clientWidth >= 600 ? 150 : 232;
   return peopleIn(room).length > 3 ? (wide ? 322 : 384) : wide ? 236 : 316;
 }
 function arrange() {
@@ -151,12 +151,15 @@ function nameWidth(name, huge) {
 }
 // A name that does not fit breaks once, at the hyphen nearest its middle.
 const fitsOn = (name, slot, huge) => nameWidth(name, huge) + 14 <= slot;
-function nameHtml(name, slot, huge) {
-  if (fitsOn(name, slot, huge)) return esc(name);
+function linesOf(name, slot, huge) {
+  if (fitsOn(name, slot, huge)) return [name];
   let at = -1;
   [...name].forEach((c, i) => { if (/[-_.]/.test(c) && Math.abs(i - name.length / 2) < Math.abs(at - name.length / 2)) at = i; });
-  return at > 0 && at < name.length - 1 ? `${esc(name.slice(0, at + 1))}<br>${esc(name.slice(at + 1))}` : esc(name);
+  return at > 0 && at < name.length - 1 ? [name.slice(0, at + 1), name.slice(at + 1)] : [name];
 }
+const nameHtml = (name, slot, huge) => linesOf(name, slot, huge).map(esc).join('<br>');
+// A half that is still too wide is set smaller, before it breaks in a word.
+const tightOn = (name, slot, huge) => linesOf(name, slot, huge).some(l => !fitsOn(l, slot, huge));
 // "away" goes beside the name, or under it when there is no room.
 const awayUnder = (name, slot, huge) => nameWidth(name, huge) + (huge ? 66 : 52) > slot;
 function labelHeight(p, slot, huge) {
@@ -184,7 +187,7 @@ function seat(p, B, x, y, size, { front = false, slot = 10, spoke = false, asked
   f.z.style.left = 11 * s + 'px';
   f.shadow.style.cssText = `left:${s}px;top:${15 * s}px;width:${10 * s}px;height:${2 * s}px`;
   paint(f.canvas, f.name, colorOf(f.name), s, f.pose);
-  setHtml(f.label, B.mini ? '' : `<span${away && awayUnder(f.name, slot, huge) ? ' class="two"' : ''}><b>${nameHtml(f.name, slot, huge)}</b>${away ? '<small>away</small>' : ''}</span>`);
+  setHtml(f.label, B.mini ? '' : `<span class="${tightOn(f.name, slot, huge) ? 'tight' : ''}${away && awayUnder(f.name, slot, huge) ? ' two' : ''}"><b>${nameHtml(f.name, slot, huge)}</b>${away ? '<small>away</small>' : ''}</span>`);
   f.label.style.cssText = `width:${slot}px;left:${6 * s - slot / 2}px;${front ? `top:${16 * s + 5}px` : 'bottom:4px'}`;
   if (B.mini) return f;
   const half = f.label.firstChild.offsetWidth / 2;   // a wide name near a wall slides in
@@ -315,8 +318,7 @@ function setTable(card, r, B, { here, last, question, roomy, huge, measuring, he
     const slot = Math.min(huge ? 230 : roomy ? 150 : 126, across > 1 ? (width - 12 * size - 8) / (across - 1) : 160);
     table.className = 'table' + (question ? ' ask' : last ? '' : ' bare');
     table.style.width = Math.round(width) + 'px';
-    const max = Math.floor((width - (roomy ? 60 : 44)) / (huge ? 14.4 : roomy ? 9.8 : 8.1)) * rows - 6;
-    const html = last ? wordsOn(last, r, { question, speaker, width, max }) : '<p>Nothing said here yet</p>';
+    const html = last ? mostWords(table, last, r, { question, speaker, width, rows, huge, roomy }) : '<p>Nothing said here yet</p>';
     setHtml(table, html);
     // Whoever spoke always has a seat.
     const seats = here.slice(0, a + b);
@@ -328,6 +330,20 @@ function setTable(card, r, B, { here, last, question, roomy, huge, measuring, he
   }
   setHtml(table, best.html);
   return best;
+}
+// As many words as fit the lines. How many letters that takes is an estimate,
+// so a longer text is tried first and measured, once for each size.
+const measured = new Map();   // message, size and lines -> how many letters
+function mostWords(table, e, r, { question, speaker, width, rows, huge, roomy }) {
+  const max = Math.floor((width - (roomy ? 60 : 44)) / (huge ? 14.4 : roomy ? 9.8 : 8.1)) * rows - 6, line = (huge ? 28 : roomy ? 19 : 16) * 1.4;
+  const html = max => wordsOn(e, r, { question, speaker, width, max }), key = [e.id, e.t, Math.round(width), rows, huge, roomy].join(' ');
+  if (measured.size > 3000) measured.clear();
+  if (!measured.has(key)) measured.set(key, [1.5, 1.35, 1.2, 1.1].map(more => Math.round(max * more)).find(more => {
+    if (brief(e, more) === brief(e, max)) return false;
+    setHtml(table, html(more));
+    return table.querySelector('.say').offsetHeight <= rows * line + 2;
+  }) || max);
+  return html(measured.get(key));
 }
 function wordsOn(e, r, { question, speaker, width, max }) {
   const when = ago(e.t), place = speaker ? null : placeOf(e.from), doubt = unproven(e);

@@ -129,27 +129,25 @@ function gist(text, max, asks) {
 
 // ---- A message in full -----------------------------------------------------
 
-// Lists, and lines in capitals, as such. Everything else stays exactly as it
-// was written, and anything unusual (code, mixed lists) is left alone.
+// `code` and **bold** inside a line.
+const MARKED = /(`[^`\n]+`|(?<![\w*])\*\*(?=\S)[^*\n]*[^*\s]\*\*(?![\w*]))/;
+const inline = s => s.split(MARKED).map((part, i) => i % 2 === 0 ? esc(part) : part[0] === '`' ? `<code>${esc(part.slice(1, -1))}</code>` : `<strong>${esc(part.slice(2, -2))}</strong>`).join('');
+
+// The same line without the marks, for a table.
+const unmarked = s => s.split(MARKED).map((part, i) => i % 2 === 0 ? part : part.replace(/^(?:`|\*\*)|(?:`|\*\*)$/g, '')).join('');
+
+// Lists, lines in capitals, code and tables as such. Everything else stays
+// exactly as it was written, and anything unusual (mixed lists) is left alone.
 function formatText(text) {
-  const caps = s => s.length >= 3 && s.length <= 70 && s === s.toUpperCase() && (s.match(/\p{Lu}/gu) || []).length >= 3 && !/[.!?,;]$/.test(s);
+  const caps = s => s.length >= 3 && s.length <= 70 && s === s.toUpperCase() && (s.match(/\p{Lu}/gu) || []).length >= 3 && !/[.!?,;`|]$/.test(s);
   const lead = s => {
     const i = s.indexOf(': ');
-    return i > 0 && caps(s.slice(0, i)) ? `<strong>${esc(s.slice(0, i + 1))}</strong>${esc(s.slice(i + 1))}` : esc(s);
+    return i > 0 && caps(s.slice(0, i)) ? `<strong>${esc(s.slice(0, i + 1))}</strong>${inline(s.slice(i + 1))}` : inline(s);
   };
   const ITEM = /^((?:[-*]|\d{1,3}[.)]|[a-zA-Z]\)) )(\S.*)$/;
-  let fence = '';
   const block = part => {
-    const plain = () => `<p>${esc(part)}</p>`, lines = part.split('\n');
-    let literal = !!fence;
-    for (const line of lines) {
-      const token = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
-      if (!token) continue;
-      literal = true;
-      if (!fence) fence = token; else if (line.trim() === fence) fence = '';
-    }
-    if (literal || /```|~~~|\r/.test(part)) return plain();
-    const intro = [], items = [];
+    const plain = () => `<p>${inline(part)}</p>`, lines = part.split('\n'), intro = [], items = [];
+    if (part.includes('\r')) return plain();
     let style = '';
     for (const line of lines) {
       const m = line.match(ITEM);
@@ -158,12 +156,27 @@ function formatText(text) {
         if (style && style !== kind) return plain();
         style = kind;
         items.push({ mark: m[1], body: lead(m[2]) });
-      } else if (/^[ \t]/.test(line) && items.length) items.at(-1).body += '\n' + esc(line);
+      } else if (/^[ \t]/.test(line) && items.length) items.at(-1).body += '\n' + inline(line);
       else if (items.length || /^[ \t]/.test(line)) return plain();
       else intro.push(caps(line) ? `<b>${esc(line)}</b>` : lead(line));
     }
     if (items.length === 1) return plain();
-    return `<p>${intro.join('\n').replaceAll('</b>\n', '</b>').replaceAll('\n<b>', '<b>')}${items.map(i => `<span class="item"><span>${esc(i.mark)}</span>${i.body}</span>`).join('')}</p>`;
+    return `<p>${intro.join('\n').replaceAll('</b>\n', '</b>').replaceAll('\n<b>', '<b>')}${items.map(i => `<span class="item"><span>${esc(i.mark)}</span><span>${i.body}</span></span>`).join('')}</p>`;
   };
-  return text.replaceAll('\r\n', '\n').split('\n\n').map(block).join('');
+  // First code (between two lines of ```) and tables, which keep their columns.
+  const out = [];
+  let words = [], rows = [], fence = '';
+  const say = () => { const t = words.join('\n').replace(/^\n+|\n+$/g, ''); if (t) out.push(...t.split('\n\n').map(block)); words = []; };
+  const set = () => { if (rows.length) out.push(`<pre>${esc(rows.join('\n'))}</pre>`); rows = []; };
+  for (const line of text.replaceAll('\r\n', '\n').split('\n')) {
+    const t = line.trim(), token = t.match(/^(`{3,}|~{3,})/)?.[1], row = /^\|.*\|$/.test(t);
+    if (fence) { if (t === fence) { set(); fence = ''; } else rows.push(line); continue; }
+    if (!row) set();
+    if (token && !t.slice(token.length).includes(token)) { say(); fence = token; }
+    else if (row) { say(); rows.push(t); }
+    else words.push(line);
+  }
+  set();
+  say();
+  return out.join('');
 }

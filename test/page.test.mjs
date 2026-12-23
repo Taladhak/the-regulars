@@ -11,7 +11,7 @@ import { LONG, NEEDS_BIN, scene, sleep, waitFor } from './helpers.mjs';
 
 const CHROME = [process.env.CHROME_BIN, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(f => f && existsSync(f));
-const real = { skip: NEEDS_BIN || (CHROME ? false : 'no Chrome found (set CHROME_BIN)'), concurrency: 3, timeout: 60000 };
+const real = { skip: NEEDS_BIN || (CHROME ? false : 'no Chrome found (set CHROME_BIN)'), concurrency: 3, timeout: 240000 };
 
 // A browser tab. js runs code in the page and returns its value.
 async function open(s, url) {
@@ -124,7 +124,9 @@ describe('the page', real, () => {
     await alpha.say('lab', 'while reading');
     await waitFor('the button', () => p.js(`!$('#down').hidden && $('#down').textContent === '1 new message'`));
     assert.equal(await p.js(`talk.scrollTop`), 300, 'a new message does not move the reader');
-    // The line at the top of the window stays there when the window changes.
+    // The line at the top of the window stays there when the window changes,
+    // with long messages above it that take more lines, or fewer.
+    await p.js(`(() => { const m = $$('.msg')[29]; talk.scrollTop = m.offsetTop + m.offsetHeight * .4; return new Promise(r => setTimeout(r, 100)); })()`);
     const at = JSON.parse(await p.js(`JSON.stringify({ id: reading.at.el.dataset.id, part: reading.at.part })`));
     for (const [w, h] of [[1200, 800], [1000, 700], [1440, 900]]) {
       await p.size(w, h);
@@ -132,6 +134,7 @@ describe('the page', real, () => {
       assert.equal(now.id, at.id, `the same message at ${w}x${h}`);
       assert.ok(Math.abs(now.part - at.part) < .02, `the same line at ${w}x${h}`);
     }
+    await p.js(`talk.scrollTop = 300; new Promise(r => setTimeout(r, 100))`);
     await p.press('#down');
     assert.ok(await p.js(FROM_END) <= 2, 'the button goes to the new message');
     assert.equal(await p.js(`$('#down').textContent`), 'Back to where you were');
@@ -307,7 +310,7 @@ describe('the page', real, () => {
       let n = 0; points.slice(1).forEach((q, i) => { const p = points[i]; if (Math.max(p.z, q.z) < 4 || !i) return; for (let k = 1; k < 40; k++) { const x = p.x + (q.x - p.x) * k / 40, y = p.y + (q.y - p.y) * k / 40; if (tables.some(b => x > b.l && x < b.l + b.w && y > b.t + 30 && y < b.t + b.h)) n++; } }); return n; })()`);
     assert.equal(over, 0);
     await p.js(`news(${rooms}, [[5, 'Ada', 'den', 'three']])`);
-    assert.deepEqual(await p.js(walkers), ['Ada'], 'a second move replaces the first');
+    assert.deepEqual(await p.js(`[${walkers}, folk.get('ada').box.getAnimations().filter(a => a instanceof Animation && !(a instanceof CSSTransition)).length]`), [['Ada'], 1], 'a second move replaces the first');
     await waitFor('the end of the walk', () => p.js(`${walkers}.length === 0`));
     assert.deepEqual(await p.js(ada), [false, true]);
     // Gone, room and all, in the middle of a walk.
@@ -341,7 +344,8 @@ describe('the page', real, () => {
     assert.equal(new Set(Object.values(first)).size, 12, 'twelve agents, twelve colors');
     assert.equal(new Set(Object.values(places).map(k => k.replace(/true|false/, ''))).size, 4, 'four rooms, four places');
     assert.match(places.bread + places.website, /^kitchen(true|false)computers/, 'a name that says what a room is for picks its place');
-    const more = `news({ aaa: [], bread: ${JSON.stringify([...NAMES, 'Orange', 'Zed'].reverse())}, website: [], x0: [], x1: [], x2: [] })`;
+    // The newcomers come first in the alphabet, where they could take over what others have.
+    const more = `news({ aaa: [], bread: ${JSON.stringify(['Aa', 'Ab', 'Ac', 'Abe', ...NAMES, 'Orange'].reverse())}, website: [], x0: [], x1: [], x2: [] })`;
     const check = async when => {
       const c = JSON.parse(await p.js(colors)), k = JSON.parse(await p.js(kinds));
       for (const n of NAMES) assert.equal(c[n], first[n], `${n} ${when}`);
@@ -465,9 +469,11 @@ describe('the page', real, () => {
   test('is light, dark or like the computer, remembers which, and can have another name', async t => {
     const p = await handFed(t, { REGULARS_TITLE: 'Night & <Day>' }), look = `[document.documentElement.dataset.look, getComputedStyle($('#hall')).backgroundColor]`;
     assert.deepEqual(await p.js(`[document.title, $('h1').innerText, $('.logo').getBoundingClientRect().width]`), ['Night & <Day>', 'Night & <Day>', 0], 'another name is written out in place of the logo');
-    assert.equal((await p.js(look))[0], 'light');
-    await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
-    await waitFor('the page to follow the computer', async () => (await p.js(look)).join() === 'dark,rgb(20, 33, 36)');
+    const computer = value => p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value }] });
+    await computer('light');
+    await waitFor('the page to follow the computer', async () => (await p.js(look)).join() === 'light,rgb(255, 255, 255)');
+    await computer('dark');
+    await waitFor('the page to follow the computer again', async () => (await p.js(look)).join() === 'dark,rgb(20, 33, 36)');
     await p.press('#look [data-look=light]');
     assert.deepEqual(await p.js(look), ['light', 'rgb(255, 255, 255)']);
     await p.reload();
@@ -479,5 +485,109 @@ describe('the page', real, () => {
     for (let i = 0; i < 3; i++) { await p.press('#look [aria-pressed=true]'); seen.push(await p.js(`$('#look [aria-pressed=true]').dataset.look`)); }
     assert.deepEqual(seen, ['dark', 'system', 'light']);
     assert.deepEqual(p.errors, []);
+  });
+
+  test('a busy room leaves the others their newest messages and their questions', async t => {
+    const p = await handFed(t), rooms = { den: ['Ada'], lab: ['Bo'] };
+    await p.js(`news(${JSON.stringify(rooms)}, [[1, 'Bo', 'lab', 'Waiting for your reply. Which one?', 9]])`);
+    await p.js(`news(${JSON.stringify(rooms)}, Array.from({ length: 1600 }, (_, i) => [2 + i, 'Ada', 'den', 'number ' + i, 1]))`);
+    assert.deepEqual(await p.js(`[state.feed.length, saidIn('lab').length, openQuestions().length, $('.room[data-room=lab] .say').textContent]`), [1500, 1, 1, 'Which one?']);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('nothing waits to be read in a room that is gone, or that another tab has read', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ den: ['Ada'], lab: ['Bo'] }, [[1, 'Ada', 'den', 'old', 5]]); markRead(state.feed); 0`);
+    await p.js(`news({ den: ['Ada'], lab: ['Bo'] }, [[2, 'Ada', 'den', 'one'], [3, 'Bo', 'lab', 'two']])`);
+    assert.deepEqual(await p.js(counts), [2, { den: '1 new', lab: '1 new' }]);
+    await p.js(`news({ lab: ['Bo'] }, [], ['Ada', 'Bo'])`);
+    assert.deepEqual(await p.js(counts), [1, { lab: '1 new' }]);
+    // The other tab saves what it has read, and the browser tells this one.
+    await p.js(`(() => { const key = seenKey(), value = JSON.stringify({ seq: 3, at: Date.now(), when: Date.now(), also: [] }); localStorage.setItem(key, value); dispatchEvent(new StorageEvent('storage', { key, newValue: value })); })()`);
+    await waitFor('nothing new', async () => (await p.js(counts))[0] === 0);
+    // One stamped a little after the last one, by a clock that was set back.
+    await p.js(`news({ lab: ['Bo'] }, [[4, 'Bo', 'lab', 'three', -0.1], [5, 'Bo', 'lab', 'four']]); markRead(state.feed); update()`);
+    assert.deepEqual(await p.js(counts), [0, {}]);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('starts again with a mentischat that lost its data, and keeps its rooms while there is none', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ lab: ['Bo'] }, [[7, 'Bo', 'lab', 'from before', 5], [8, 'Bo', 'lab', 'also from before', 4]]); markRead(state.feed); openRoom('lab')`);
+    await p.js(`applyState({ connected: false, viewer: 'Viewer', server: state.server, error: 'It is down', agents: [], rooms: [] }); update()`);
+    assert.deepEqual(await p.js(`[state.rooms.length, view.open, !$('#trouble').hidden, $$('#talk .msg').length]`), [1, 'lab', true, 2]);
+    await p.js(`news({ lab: ['Bo'] }, [[1, 'Bo', 'lab', 'a new start']])`);
+    assert.deepEqual(await p.js(`[state.feed.map(e => e.text), $$('#talk .copy').map(e => e.textContent), $('.room[data-room=lab] .say').textContent]`), [['a new start'], ['a new start'], 'a new start']);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('comes back to the same line after "Show earlier messages", and in a low window', async t => {
+    const p = await handFed(t);
+    await p.js(`news({ den: ['Ada'], lab: ['Bo'] }, Array.from({ length: 700 }, (_, i) => [i + 1, 'Bo', 'lab', 'number ' + (i + 1), 1000 - i])); markRead(state.feed); openRoom('lab')`);
+    for (let i = 0; i < 2; i++) { await p.js(`$('#earlier').scrollIntoView()`); await p.press('#earlier'); }
+    await p.js(`elFor('150').scrollIntoView()`);
+    await sleep(200);
+    const before = await p.js(TOP(150));
+    await p.press('#back');
+    await p.js(`openRoom('lab')`);
+    await sleep(200);
+    assert.ok(Math.abs(await p.js(TOP(150)) - before) <= 2, 'the same message at the same height');
+    // The rooms are hidden in a low window, so only the words change size.
+    await p.size(880, 560);
+    await p.js(`elFor('150').scrollIntoView()`);
+    await sleep(200);
+    const low = await p.js(TOP(150));
+    await p.size(640, 560);
+    assert.ok(Math.abs(await p.js(TOP(150)) - low) <= 2, 'and after a resize');
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('shows code, tables and bold as such, and still as text only', async t => {
+    const p = await handFed(t);
+    const html = text => p.js(`formatText(${JSON.stringify(text)})`);
+    assert.equal(await html('Run `npm <b>` and **do** it, 2 ** 3 ** 4, **open'), '<p>Run <code>npm &lt;b&gt;</code> and <strong>do</strong> it, 2 ** 3 ** 4, **open</p>');
+    assert.equal(await html('Before\n```js\nif (a < b) {\n\n  **go**\n}\n```\nAfter'), '<p>Before</p><pre>if (a &lt; b) {\n\n  **go**\n}</pre><p>After</p>');
+    assert.equal(await html('| a | b |\n|---|---|\n| <i> | 2 |'), '<pre>| a | b |\n|---|---|\n| &lt;i&gt; | 2 |</pre>');
+    assert.equal(await html('```\nnever closed <b>'), '<pre>never closed &lt;b&gt;</pre>');
+    await p.js(`news({ lab: ['Bo'] }, [[1, 'Bo', 'lab', 'Use **this** with \`that\`.']])`);
+    assert.equal(await p.js(`$('.room[data-room=lab] .say').textContent`), 'Use this with that.', 'a table has the words without the marks');
+  });
+
+  test('has nothing over anything else at any width, and room for what it has to explain', async t => {
+    const p = await handFed(t), out = {}, everyone = ['Bo', 'Ada', 'Waiting-One', 'Waiting-Two', 'Waiting-Three', 'Waiting-Four'];
+    await p.js(`news({ lab: ['Bo'], den: ['Ada'] }, [[1, 'Bo', 'lab', 'Waiting for your reply. Which one?', 9], [2, 'Ada', 'den', 'Waiting for your reply. And this?', 8]], ${JSON.stringify(everyone)}); markRead(state.feed); update()`);
+    const clash = `(() => {
+      const parts = ['h1', '#n-new', '#n-none', '#n-ask', '#lobby', '#help summary', '#pause', '#look'].map(q => $(q)).filter(e => e.closest('#hall') && !e.closest('[hidden]') && e.offsetWidth > 1).map(e => [e.id || e.tagName, e.getBoundingClientRect()]);
+      return parts.flatMap(([a, x], i) => [...(x.right > innerWidth + 1 ? [a + ' is cut'] : []), ...parts.slice(i + 1).filter(([, y]) => x.left < y.right - 1 && y.left < x.right - 1).map(([b]) => a + ' over ' + b)]);
+    })()`;
+    for (const news of [false, true]) {
+      if (news) await p.js(`news({ lab: ['Bo'], den: ['Ada'] }, Array.from({ length: 20 }, (_, i) => [3 + i, 'Bo', 'lab', 'Waiting for your reply. More?']), ${JSON.stringify(everyone)})`);
+      for (const w of [1440, 1280, 1181, 1180, 1001, 1000, 901, 900, 761, 760, 561, 560, 390, 375, 360]) {
+        await p.size(w, 800);
+        const c = await p.js(clash);
+        if (c.length) out[`${news ? 'news' : 'nothing new'} at ${w}`] = c;
+      }
+    }
+    assert.deepEqual(out, {});
+    assert.equal(await p.js('document.title'), '(20) The Regulars');
+    // A room it can't join says why, in full. With no rooms, help is in reach.
+    await p.js(`applyState({ connected: true, viewer: 'Viewer', server: state.server, agents: [], rooms: [{ room: 'kitchen', public: true, members: [], problem: '#kitchen was made before this mentischat required signatures, so nobody new can join it. Make the room again to see it here. (signature_required)' }] }); update()`);
+    for (const w of [360, 390, 560]) {
+      await p.size(w, 800);
+      assert.ok(await p.js(`(() => { const n = $('.note span').getBoundingClientRect(); return n.bottom <= $('.room').getBoundingClientRect().bottom && n.top >= $('.sign').getBoundingClientRect().bottom; })()`), `the reason fits at ${w}`);
+    }
+    await p.js('news({})');
+    await p.press('#help summary');
+    assert.equal(await p.js(`$('#help').open`), true);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('takes no harm from what is stored in the browser', async t => {
+    const p = await handFed(t);
+    await p.js(`localStorage.setItem('regulars.colors', '[null, 3, ["ada", 7]]'); localStorage.setItem('regulars.places', '{"lab":1}'); 0`);
+    await p.reload();
+    await p.setUp();
+    await p.js(`news({ lab: ['Ada'] }, [[1, 'Ada', 'lab', 'hello']])`);
+    assert.deepEqual([await p.js(`$('.room[data-room=lab] .say').textContent`), p.errors], ['hello', []]);
   });
 });

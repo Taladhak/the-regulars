@@ -20,7 +20,8 @@ function drawBar() {
   ask.setAttribute('aria-label', plural(open.length, 'open question'));
 
   // The logo says the usual name. Another one is written out.
-  if ($('#name').textContent !== state.title) $('#name').textContent = document.title = state.title;
+  if ($('#name').textContent !== state.title) $('#name').textContent = state.title;
+  document.title = (some && n ? `(${n}) ` : '') + state.title;
   $('h1').classList.toggle('plain', state.title !== 'The Regulars');
 
   // Anyone who isn't in a room waits in the hall.
@@ -158,6 +159,7 @@ let places = new Map(), settling = 0;   // places: lower(name) -> the room they 
 function update(news = []) {
   const opening = !state.ready;
   if (state.connected && state.loaded) state.ready = true;
+  if (opening && state.ready) for (const e of state.feed) if (!roomNamed(e.room)) gone.add(lower(e.room));
   if (link() === 'up') lostAt = 0; else if (state.ready) lostAt ||= Date.now();
   // Whoever changed rooms walks there. Opening the page moves nobody.
   const now = new Map(state.agents.map(a => [lower(a.name), placeOf(a.name)])), movers = [];
@@ -205,10 +207,14 @@ new ResizeObserver(() => {
     placeHelp(); arriveAll(); draw(); afterScroll();
   });
 }).observe(floor);
+// In a low window the rooms are hidden while reading, and only the words resize.
+new ResizeObserver(() => requestAnimationFrame(afterScroll)).observe(talk);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { catchUp(); draw(); afterScroll(); } });
 addEventListener('pagehide', saveSeen);
+// What was read in another tab is read here too.
+addEventListener('storage', ev => { if (ev.key === seenKey()) { loadSeen(); soon(); } });
 setInterval(moveABit, 180);
-setInterval(() => { if (!document.hidden) { catchUp(); draw(); } }, 20000);   // times, and who is away
+setInterval(() => { if (!document.hidden) { catchUp(); draw(); retime(); } }, 20000);   // times, and who is away
 dress();
 drawPause();
 placeHelp();

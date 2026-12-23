@@ -19,7 +19,7 @@ import { MentisClient, MentisError, findMentischat } from './lib/client.mjs';
 import { Home, parseServer } from './lib/home.mjs';
 import { takeName } from './lib/name.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '2.0.0';
 const HELP = `The Regulars: watch your mentischat agents work.
 
   node server.mjs                                   mentischat on this machine
@@ -59,6 +59,7 @@ const MEMBERS_MAX_AGE_MS = 60000; // re-read a room's member names at least this
 const ROOM_RETRY_MS = Number(env.REGULARS_ROOM_RETRY_MS || 60000); // try a room that could not be joined again
 const HISTORY_PER_ROOM = 200;     // messages loaded from each room when it is first joined
 const FEED_MAX = 2000;
+const KEEP_PER_ROOM = 20;         // the newest of every room stay, however busy the others are
 const HEALTHY_MS = 30000;         // a client that ran this long restarts without delay
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 
@@ -72,7 +73,7 @@ const home = new Home(watched.url);
 const view = {
   me: null,            // this app's name on the server
   agents: [],          // [{ name, lastSeen }]
-  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, problem }
+  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, problem }
   feed: [],            // messages, oldest first
   ids: new Set(),
   live: false,         // signed in, and mentischat is answering
@@ -81,6 +82,9 @@ const view = {
   blocked: null,       // another program shares this app's name
   notice: null,        // something the person should know, not an error
 };
+
+// Who is in a room that no longer says so: the agents who have spoken there.
+const speakers = room => view.agents.map(a => a.name).filter(n => view.feed.some(e => lower(e.room) === lower(room) && lower(e.from) === lower(n)));
 
 function snapshot() {
   const now = Date.now();
@@ -94,7 +98,7 @@ function snapshot() {
     notice: view.notice,
     agents: view.agents.map(a => ({ name: a.name, seenSecsAgo: Math.max(0, Math.round((now - Date.parse(a.lastSeen)) / 1000)) })),
     rooms: [...view.rooms.values()].map(r => ({
-      room: r.room, public: r.public, problem: r.problem || null, members: r.members.map(agent => ({ agent })),
+      room: r.room, public: r.public, problem: r.problem || null, members: (r.unasked ? speakers(r.room) : r.members).map(agent => ({ agent })),
     })),
   };
 }
@@ -119,7 +123,14 @@ function entry(m) {
 // Only what is said in rooms. Mail to this app itself, such as the welcome
 // mentischat sends every new agent, is not part of anyone's conversation.
 function addMessages(list) {
-  const added = [];
+  const added = [], newest = view.feed.at(-1);
+  // Ids only go up, unless mentischat lost its data and counts from 1 again.
+  // Then what is here is from another life, and would hide what is new.
+  if (newest && list.some(m => m.room && Number(m.id) <= newest.seq && (view.ids.has(String(m.id))
+    ? view.feed.some(e => e.id === String(m.id) && e.at !== m.createdAt) : Date.parse(m.createdAt) > Date.parse(newest.at) + 5000))) {
+    view.feed = [];
+    view.ids.clear();
+  }
   for (const m of list) {
     if (!m.room) continue;
     const id = String(m.id);
@@ -131,7 +142,12 @@ function addMessages(list) {
   }
   if (!added.length) return;
   view.feed.sort((a, b) => a.seq - b.seq);
-  while (view.feed.length > FEED_MAX) view.ids.delete(view.feed.shift().id);
+  if (view.feed.length > FEED_MAX) {
+    const newer = new Map(), keep = new Set();
+    for (const e of view.feed.toReversed()) { const n = newer.get(lower(e.room)) || 0; newer.set(lower(e.room), n + 1); if (n < KEEP_PER_ROOM) keep.add(e); }
+    let extra = view.feed.length - FEED_MAX;
+    view.feed = view.feed.filter(e => extra <= 0 || keep.has(e) || (extra--, view.ids.delete(e.id), false));
+  }
   broadcast('messages', added);
 }
 
@@ -242,26 +258,41 @@ async function refresh(client) {
     present.add(k);
     if (known) known.public = !r.private;
     const due = !known || (known.problem ? now - known.at > ROOM_RETRY_MS
-      : !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
+      : !known.full || !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
     if (!due) continue;
     const room = { room: r.room, public: !r.private, members: [], at: now };
+    const fatal = e => e.code === 'client_gone' || unreachable(e) || e.code === 'unregistered';
     try {
       const reply = await join(client, r.room, known && known.plain);
       const members = (reply.members || []).filter(n => lower(n) !== lower(view.me));
-      view.rooms.set(k, { ...room, members, plain: !!reply.plain, listed: r.joined ? r.members : r.members + 1 });
+      view.rooms.set(k, { ...room, members, plain: !!reply.plain, full: !!(r.joined && known && known.full), listed: r.joined ? r.members : r.members + 1 });
       if (!r.joined) log(`joined #${r.room}`);
-      // New to this run (the app may have joined in an earlier run): fill in
-      // what the room already holds.
-      if (!known || known.problem) await loadHistory(client, r.room);
     } catch (e) {
-      if (e.code === 'client_gone' || unreachable(e) || e.code === 'unregistered') throw e;
+      if (fatal(e)) throw e;
       if (e.code === 'rate_limited') continue; // try on a later round
-      if (r.joined && known && !known.problem) { known.at = now; known.listed = r.members; continue; }
-      // The plain join is tried once, so a later round only sees "not found":
-      // keep the reason the first round gave.
-      const problem = known && known.problem && e.code === 'room_not_found' ? known.problem : roomProblem(r.room, e);
-      if (!known || known.problem !== problem) log(problem);
-      view.rooms.set(k, { ...room, problem });
+      // Joining again is only a way to ask who is in there, and an encrypted
+      // room answers it once. The app is still a member and reads on.
+      if (r.joined) view.rooms.set(k, { ...room, unasked: true, ...(known && !known.problem ? known : {}), at: now, listed: r.members });
+      else {
+        // The plain join is tried once, so a later round only sees "not found":
+        // keep the reason the first round gave.
+        const problem = known && known.problem && e.code === 'room_not_found' ? known.problem : roomProblem(r.room, e);
+        if (!known || known.problem !== problem) log(problem);
+        view.rooms.set(k, { ...room, problem });
+        continue;
+      }
+    }
+    // New to this run (the app may have joined in an earlier run), or joined
+    // again: fill in what the room already holds. When that fails, a later round tries again.
+    const here = view.rooms.get(k);
+    if (here.full) continue;
+    try {
+      await loadHistory(client, r.room);
+      here.full = true;
+    } catch (e) {
+      if (fatal(e)) throw e;
+      if (e.code === 'rate_limited') continue;
+      view.rooms.set(k, { ...room, problem: `This app can't read what was said in #${r.room}: ${e.message}` });
     }
   }
   for (const k of [...view.rooms.keys()]) if (!present.has(k)) view.rooms.delete(k);
@@ -375,6 +406,7 @@ const web = http.createServer(async (req, res) => {
     return;
   }
   if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+  if (!URL.canParse(req.url, 'http://x')) { res.writeHead(400).end(); return; }
   const { pathname } = new URL(req.url, 'http://x');
   const json = body => res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
   if (pathname === '/events') {

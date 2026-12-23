@@ -22,8 +22,10 @@ const state = {
   feed: [],            // room messages, oldest first: { seq, id, at, t, from, room, text, encrypted, verified }
   loaded: false,       // the messages so far have come
   ready: false,        // loaded and connected, at least once
+  restarted: false,    // mentischat lost its data: what was drawn is from before
 };
 const FEED_MAX = 1500;
+const KEEP_PER_ROOM = 20;    // the newest of every room stay, however busy the others are
 const TALKING_MS = 8000;     // an agent is talking for this long after a message
 const QUIET_MS = 3600000;    // a room is quiet, and an agent away, after an hour
 
@@ -76,7 +78,7 @@ const asks = e => said(e).kind === 'wait';
 // A short message whole; of a long one, what it is about. A long question
 // gives its first sentence as well as the question.
 function brief(e, max) {
-  const { kind, rest } = said(e), text = rest.trim();
+  const { kind, rest } = said(e), text = unmarked(rest.trim());
   if (text.length <= max && !/\n|https?:/.test(text)) return text;
   let out = gist(text, max, kind === 'wait');
   if (kind === 'wait' && out.startsWith('… ') && max - out.length > 44) {
@@ -117,7 +119,9 @@ let seen = null, savedAt = 0;
 const seenKey = () => 'regulars.seen ' + state.server;
 const after = (mark, e) => e.seq > mark.seq || e.t > mark.at; // the time counts too, in case the server's ids start over
 const isNew = e => !!seen && after(seen, e) && !seen.also.has(e.seq);
-const newIn = room => (room ? saidIn(room) : state.feed).filter(isNew).length;
+const newIn = room => (room ? saidIn(room) : state.feed.filter(e => roomNamed(e.room))).filter(isNew).length;
+// Rooms that were here and are not any more. Nothing in them waits to be read.
+const gone = new Set();
 function saveSeen() { if (seen) { savedAt = Date.now(); memory.set(seenKey(), { ...seen, also: [...seen.also] }); } }
 function loadSeen() {
   const s = memory.get(seenKey());
@@ -131,10 +135,10 @@ function markRead(messages) {
 }
 // Nothing left to read: from here on, "new" means newer than this.
 function catchUp() {
-  if (!state.ready || !state.connected || (seen && (document.hidden || state.feed.some(isNew)))) return;
-  const e = state.feed.at(-1), was = seen || { seq: 0, at: 0, also: new Set() };
+  if (!state.ready || !state.connected || (seen && (document.hidden || state.feed.some(e => isNew(e) && !gone.has(lower(e.room)))))) return;
+  const e = state.feed.at(-1), was = seen || { seq: 0, at: 0, also: new Set() }, latest = state.feed.reduce((t, e) => Math.max(t, e.t), was.at);
   const moved = !seen || (e && e.seq > was.seq) || was.also.size;
-  seen = { seq: Math.max(was.seq, e ? e.seq : 0), at: Math.max(was.at, e ? e.t : 0), when: Date.now(), also: new Set() };
+  seen = { seq: Math.max(was.seq, e ? e.seq : 0), at: latest, when: Date.now(), also: new Set() };
   if (moved || Date.now() - savedAt > 15000) saveSeen();
 }
 
@@ -142,8 +146,9 @@ function catchUp() {
 // An agent keeps its shirt and a room keeps its place, in this browser, after
 // a reload and when others come or go.
 
-const shirts = new Map((memory.get('regulars.colors') || []).filter(x => SHIRTS.includes(x[1])));
-const homes = new Map((memory.get('regulars.places') || []).filter(x => PLACES.ALL.includes(x[1]?.kind)));
+const kept = (key, good) => { const l = memory.get(key); return new Map(Array.isArray(l) ? l.filter(x => Array.isArray(x) && good(x[1])) : []); };
+const shirts = kept('regulars.colors', c => SHIRTS.includes(c));
+const homes = kept('regulars.places', p => PLACES.ALL.includes(p?.kind));
 const colorOf = name => COLOR_WORDS[lower(name)] || shirts.get(lower(name)) || SHIRTS[hash32(lower(name)) % 8];
 const homeOf = room => homes.get(lower(room)) || { kind: PLACES.ALL[0], flip: false };
 function keep(key, map, present) {
@@ -151,13 +156,14 @@ function keep(key, map, present) {
   memory.set(key, [...map]);
 }
 function pickLooks() {
-  // A new name takes the next color that nobody here has; when all are taken, they repeat.
+  // A new name takes the next color that the fewest here have.
   const names = [...new Set([...state.agents.map(a => a.name), ...state.feed.map(e => e.from)].map(lower))].sort();
-  const used = new Set(names.map(n => COLOR_WORDS[n] || shirts.get(n))), fresh = names.filter(n => !COLOR_WORDS[n] && !shirts.has(n));
+  const used = new Map(SHIRTS.map(c => [c, 0])), fresh = names.filter(n => !COLOR_WORDS[n] && !shirts.has(n)), wear = c => used.set(c, (used.get(c) || 0) + 1);
+  for (const n of names) if (!fresh.includes(n)) wear(COLOR_WORDS[n] || shirts.get(n));
   for (const n of fresh) {
-    const at = hash32(n) % 8, c = SHIRTS.map((_, i) => SHIRTS[(at + i) % SHIRTS.length]).find(x => !used.has(x)) || SHIRTS[at];
-    shirts.set(n, c);
-    used.add(c);
+    const at = hash32(n) % 8, order = SHIRTS.map((_, i) => SHIRTS[(at + i) % SHIRTS.length]), least = Math.min(...order.map(c => used.get(c)));
+    shirts.set(n, order.find(c => used.get(c) === least));
+    wear(shirts.get(n));
   }
   if (fresh.length) keep('regulars.colors', shirts, new Set(names));
   // A room's name picks its place when it can. `flip` puts its big piece on the other side.
@@ -177,9 +183,15 @@ function applyState(s) {
   state.error = s.error || null;
   state.install = s.install || null;
   state.notice = s.notice || null;
+  // An app that starts without mentischat knows no rooms. The page does, and
+  // says that they may be out of date.
+  if (!state.connected && !s.rooms?.length && state.rooms.length && state.server === server) return;
+  const before = state.rooms;
   state.agents = (s.agents || []).filter(a => !same(a.name, state.viewer));
   state.rooms = (s.rooms || []).map(r => ({ ...r, members: r.members.map(m => m.agent) })).sort((a, b) => lower(a.room) < lower(b.room) ? -1 : 1);
   known = null;
+  for (const r of before) if (!roomNamed(r.room)) gone.add(lower(r.room));
+  for (const r of state.rooms) gone.delete(lower(r.room));
   if (state.server !== server) loadSeen();
 }
 
@@ -187,12 +199,20 @@ function applyState(s) {
 // news. A room the page has not shown before brings its history in one go, and
 // of that only the last minute is news. While the page is still opening every
 // room is one it has not shown, so what counts as read is left alone.
-const seenIds = new Set();
+const seenIds = new Map();   // id -> when it was sent
 function addMessages(list) {
+  // Ids only go up, unless mentischat lost its data and counts from 1 again.
+  const newest = state.feed.at(-1);
+  if (newest && list.some(e => e.room && e.seq <= newest.seq && (seenIds.has(e.id) ? seenIds.get(e.id) !== e.at : Date.parse(e.at) > newest.t + 5000))) {
+    state.feed = [];
+    state.restarted = true;
+    seenIds.clear();
+    if (seen) seen = { ...seen, seq: 0, also: new Set() };
+  }
   const news = [], old = [], last = state.feed.at(-1)?.t || 0, shown = new Set(state.feed.map(e => lower(e.room)));
   for (const e of list) {
     if (seenIds.has(e.id) || !e.room) continue;
-    seenIds.add(e.id);
+    seenIds.set(e.id, e.at);
     if (e.verified && !e.encrypted) signedRooms.add(lower(e.room));
     e.t = Date.parse(e.at);
     state.feed.push(e);
@@ -203,6 +223,11 @@ function addMessages(list) {
   known = null;
   if (state.ready && seen && old.length) { for (const e of old) seen.also.add(e.seq); saveSeen(); }
   state.feed.sort((a, b) => a.seq - b.seq);
-  if (state.feed.length > FEED_MAX) state.feed.splice(0, state.feed.length - FEED_MAX);
+  if (state.feed.length > FEED_MAX) {
+    const newer = new Map(), keep = new Set();
+    for (const e of state.feed.toReversed()) { const n = newer.get(lower(e.room)) || 0; newer.set(lower(e.room), n + 1); if (n < KEEP_PER_ROOM) keep.add(e); }
+    let extra = state.feed.length - FEED_MAX;
+    state.feed = state.feed.filter(e => extra <= 0 || keep.has(e) || (extra--, false));
+  }
   return news;
 }

@@ -147,7 +147,8 @@ export async function scene(t) {
 
   // A program that stands in for mentischat's client: answers each tool with
   // the reply given (or the one for a room: 'join_room lab'), and writes
-  // every tool it is asked for to a file.
+  // every tool it is asked for to a file. An array is one reply for each time
+  // it is asked, the last one from then on.
   async function fakeClient(replies) {
     const file = path.join(dir, 'bin', 'mentischat'), asked = path.join(dir, 'asked.log');
     await mkdir(path.dirname(file), { recursive: true });
@@ -158,7 +159,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
   const m = JSON.parse(line);
   if (m.method === 'tools/call') fs.appendFileSync(${JSON.stringify(asked)}, m.params.name + ' ' + JSON.stringify(m.params.arguments) + '\\n');
   if (m.id === undefined) return;
-  const body = m.method === 'tools/call' ? replies[m.params.name + ' ' + m.params.arguments.room] ?? replies[m.params.name] ?? {} : {};
+  const found = m.method === 'tools/call' ? replies[m.params.name + ' ' + m.params.arguments.room] ?? replies[m.params.name] ?? {} : {};
+  const body = Array.isArray(found) ? found.length > 1 ? found.shift() : found[0] : found;
   const answer = () => console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: m.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify(body) }], isError: !!body.error } : {} }));
   setTimeout(answer, m.method === 'tools/call' && m.params.name === 'check_inbox' ? m.params.arguments.wait_ms : 0);
 });

@@ -13,7 +13,7 @@ const reading = {
   fresh: new Set(),      // ids of the messages that were new when they were listed
   half: new Map(),       // id -> { start, end }: which of its ends have been on the screen
   full: new Set(),       // very long messages opened in full
-  spots: new Map(),      // lower(room) -> how far down the reader was when they left
+  spots: new Map(),      // lower(room) -> where the reader was when they left: { top, from }
   at: null,              // the message at the top of the window, and how much of it is above
   origin: null,          // where the reader was before "go to the newest"
   next: null,            // the unread message the button leads to
@@ -102,12 +102,15 @@ function fill() {
 }
 function whoIsHere() {
   const r = roomNamed(view.open);
-  if (!r) { setHtml($('#who'), `#${esc(view.open)} has closed.`); return; }
+  if (!r) { setHtml($('#who'), `#${esc(view.open)} has closed.`); $('#all').hidden = true; return; }
   const out = membersElsewhere(r.room), places = [...new Set(out.map(m => placeOf(m) || ''))];
   const text = r.problem ? (r.public ? 'Closed to this app' : 'Private room')
     : [presence(peopleIn(r.room)), ...places.map(p => { const l = out.filter(m => (placeOf(m) || '') === p); return `${listed(l)} ${l.length === 1 ? 'is' : 'are'} ${p ? 'in #' + p : 'out'}.`; }),
       state.feed.length && !signedRooms.size ? 'Messages here aren\'t signed, so names aren\'t proven.' : ''].filter(Boolean).join(' ');
-  setHtml($('#who'), esc(text));
+  const who = $('#who'), all = $('#all');
+  setHtml(who, esc(text));
+  // Names that do not fit in the lines there are can be opened.
+  if (!who.classList.contains('all')) all.hidden = who.scrollHeight <= who.clientHeight + 2;
   for (const flag of talk.querySelectorAll('.flag')) { const e = saidIn(r.room).find(x => x.id === flag.parentNode.dataset.id); if (e) setFlag(flag, e); }
 }
 // New words in the open room. A reader at the end follows a short one; anyone
@@ -115,10 +118,27 @@ function whoIsHere() {
 function refill(news) {
   const atEnd = talk.scrollHeight - talk.scrollTop - talk.clientHeight < 40, height = talk.scrollHeight, m = topMessage(), top = m && m.offsetTop - talk.scrollTop;
   const mine = news.filter(e => same(e.room, view.open));
-  for (const e of mine) reading.fresh.add(e.id);
+  if (state.restarted) forget();
+  for (const e of saidIn(view.open)) if (isNew(e)) reading.fresh.add(e.id);
   fill();
   if (atEnd && mine.length && talk.scrollHeight - height <= 170) talk.scrollTop = talk.scrollHeight;
   else if (m?.isConnected) talk.scrollTop = m.offsetTop - top;
+}
+
+// mentischat lost its data, so its ids mean other messages now.
+function forget() {
+  state.restarted = false;
+  reading.from = 0;
+  reading.at = reading.origin = null;
+  for (const l of [reading.fresh, reading.half, reading.full, reading.spots]) l.clear();
+  talk.replaceChildren();
+}
+// After midnight, a time from yesterday says so.
+let day = new Date().toDateString();
+function retime() {
+  if (day === new Date().toDateString()) return;
+  day = new Date().toDateString();
+  for (const el of talk.querySelectorAll('.from time')) el.textContent = clock(Date.parse(el.dateTime));
 }
 
 // ---- Where the reader is ---------------------------------------------------
@@ -169,21 +189,25 @@ function afterScroll() {
 let turnedAt = -1e4;
 addEventListener('click', ev => { if (ev.detail && performance.now() - turnedAt < 400) { ev.stopPropagation(); ev.preventDefault(); } }, true);
 
+const leave = () => reading.spots.set(lower(view.open), { top: talk.scrollTop, from: reading.from });
 // Opens a room at the message with this id, else at the first new one, else
 // where the reader left it, else at the end.
 function openRoom(room, id) {
-  if (view.open) reading.spots.set(lower(view.open), talk.scrollTop); else reading.floorTop = floor.scrollTop;
+  if (state.restarted) forget();
+  if (view.open) leave(); else reading.floorTop = floor.scrollTop;
   turnedAt = performance.now();
   arriveAll();
   view.open = room;
   reading.origin = reading.at = null;
   const l = saidIn(room), firstNew = l.findIndex(isNew), wanted = id ? l.findIndex(e => e.id === id) : -1;
   reading.fresh = new Set(l.filter(isNew).map(e => e.id));
-  const start = Math.min(Math.max(0, l.length - LIST_MAX), ...[firstNew, wanted].filter(i => i >= 0));
-  reading.from = start > 0 ? l[start].seq : 0;
+  const start = Math.min(Math.max(0, l.length - LIST_MAX), ...[firstNew, wanted].filter(i => i >= 0)), left = reading.spots.get(lower(room));
+  reading.from = left && !id && firstNew < 0 ? left.from : start > 0 ? l[start].seq : 0;
   document.body.classList.add('reading');
   read.hidden = false;
   $('#room').textContent = '#' + room;
+  $('#who').classList.remove('all');
+  $('#all').textContent = 'Show everyone';
   talk.setAttribute('aria-label', `#${room} messages, oldest first`);
   talk.replaceChildren();
   fill();
@@ -192,7 +216,7 @@ function openRoom(room, id) {
   draw();
   floor.scrollTop = 0;
   remember(room);
-  const line = talk.querySelector('.since'), goal = id ? elFor(id) : line, target = id ? goal : first, spot = reading.spots.get(lower(room));
+  const line = talk.querySelector('.since'), goal = id ? elFor(id) : line, target = id ? goal : first, spot = left?.top;
   talk.scrollTop = !id && first && spot > first.offsetTop && spot < endOf(first) ? spot : goal ? goal.offsetTop - 8 : spot ?? talk.scrollHeight;
   land(target);
   afterScroll();
@@ -201,7 +225,7 @@ function closeRoom() {
   const room = view.open;
   if (!room) return;
   turnedAt = performance.now();
-  reading.spots.set(lower(room), talk.scrollTop);
+  leave();
   arriveAll();
   view.open = null;
   reading.fresh.clear();
@@ -211,7 +235,7 @@ function closeRoom() {
   remember(null);
   floor.scrollTop = reading.floorTop;
   const card = cards.get(lower(room));
-  if (card) { card.name.focus({ preventScroll: true }); card.box.scrollIntoView({ block: 'nearest' }); }
+  if (card) { card.name.focus({ preventScroll: true }); card.box.scrollIntoView({ block: 'nearest' }); } else floor.focus();
 }
 // The browser's own Back button closes a room, like Escape.
 let stepped = false;
@@ -222,6 +246,10 @@ function remember(room) {
 }
 addEventListener('popstate', () => { stepped = false; closeRoom(); });
 $('#back').onclick = closeRoom;
+$('#all').onclick = () => {
+  $('#all').textContent = $('#who').classList.toggle('all') ? 'Show fewer' : 'Show everyone';
+  whoIsHere();
+};
 $('#down').onclick = () => {
   const to = $('#down').dataset.back ? null : reading.next, from = talk.scrollTop;
   if ($('#down').dataset.back) { talk.scrollTop = reading.origin; reading.origin = null; }
