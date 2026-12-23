@@ -358,7 +358,9 @@ function publishState() {
   for (const res of pages) res.write(`event: state\ndata: ${s}\n\n`);
 }
 
-const FILES = { '/': ['index.html', 'text/html'], '/regulars.css': ['regulars.css', 'text/css'], '/regulars.js': ['regulars.js', 'text/javascript'] };
+// Everything the browser may ask for. Any other path is not found.
+const FILES = { '/': ['index.html', 'text/html'], '/regulars.css': ['regulars.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+for (const name of ['words', 'people', 'places', 'world', 'rooms', 'talk', 'regulars']) FILES[`/${name}.js`] = [`${name}.js`, 'text/javascript'];
 
 // The page has no login, so only this machine's own addresses may ask for it:
 // a website that points its own name at 127.0.0.1 gets nothing.

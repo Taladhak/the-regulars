@@ -41,232 +41,320 @@ async function open(s, url) {
     await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await js('new Promise(r => setTimeout(r, 250))');
   };
+  // A press and a key as a person makes them. A press waits out the moment in
+  // which the page ignores the second half of a double press.
+  const press = async selector => {
+    await sleep(420);
+    const at = await js(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
+    await js('new Promise(r => setTimeout(r, 60))');
+  };
+  const key = async (name, code) => {
+    const k = { key: name, code: name, windowsVirtualKeyCode: code, ...(name === 'Enter' ? { text: '\r' } : {}) };
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', ...k });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
+    await js('new Promise(r => setTimeout(r, 60))');
+  };
   await cdp('Runtime.enable');
-  await size(1400, 900);
+  await size(1440, 900);
   await cdp('Page.navigate', { url });
-  const reload = async () => { await js('window.old = true'); await cdp('Page.reload'); await waitFor('the page again', () => js('!window.old && view.ready')); };
-  return { js, size, errors, cdp, reload };
+  const reload = async () => { await js('window.old = true'); await cdp('Page.reload'); await waitFor('the page again', () => js('!window.old && state.ready')); };
+  return { js, size, press, key, errors, cdp, reload };
 }
 
-const SIZES = [[1440, 900], [1280, 720], [1060, 768], [1920, 1080], [375, 812], [720, 450], [1440, 900]];
-const DRAWN = [[1440, 900], [1280, 720], [1060, 768], [1920, 1080], [375, 812]]; // at 720x450 (about 200% zoom) names replace the people
-const FROM_END = `Math.round(list.scrollHeight - list.clientHeight - list.scrollTop)`;
+const SIZES = [[1440, 900], [1280, 720], [1060, 768], [1920, 1080], [2560, 1440], [375, 812], [720, 450], [1440, 900]];
+const FROM_END = `Math.round(talk.scrollHeight - talk.clientHeight - talk.scrollTop)`;
 // How far a message starts below the top of the list.
-const TOP = id => `Math.round(document.getElementById('m${id}').getBoundingClientRect().top - list.getBoundingClientRect().top)`;
+const TOP = id => `Math.round(elFor('${id}').getBoundingClientRect().top - talk.getBoundingClientRect().top)`;
+// Everything drawn is inside its room, and nothing covers a name, the words or a sign.
 const FITS = `(() => {
-  const seen = e => e.offsetWidth > 0, r = e => e.getBoundingClientRect(), hit = (p, q, y) => p.left < q.right - 1 && q.left < p.right - 1 && p.top < q.bottom - y && q.top < p.bottom - y;
-  const all = $$('.floor .who2').filter(seen), box = e => r(e.closest('.floor')), out = (e, f = box(e), q = r(e)) => q.left < f.left - 1 || q.right > f.right + 1 || q.top < f.top - 1 || q.bottom > f.bottom + 1;
-  return { wide: document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight, outside: all.filter(e => out(e)).length,
-    overlaps: all.flatMap((a, i) => all.slice(i + 1).filter(b => hit(r(a), r(b), 3))).length, halfNames: $$('.floor .tag').filter(seen).filter(e => out(e)).length };
+  const seen = e => !e.closest('[hidden]') && e.offsetWidth > 0, r = e => e.getBoundingClientRect(), hit = (p, q) => p.left < q.right - 1 && q.left < p.right - 1 && p.top < q.bottom - 1 && q.top < p.bottom - 1;
+  const inside = (q, f) => q.left >= f.left - 1 && q.right <= f.right + 1 && q.top >= f.top - 1 && q.bottom <= f.bottom + 1;
+  const rooms = $$('.room').filter(seen).map(r), names = $$('.one .name span').filter(seen), tables = $$('.table').filter(seen), bodies = $$('.one canvas').filter(seen);
+  const clash = (a, b) => a.flatMap(x => b.filter(y => x !== y && hit(r(x), r(y)))).length;
+  return { sideways: floor.scrollWidth > floor.clientWidth || document.documentElement.scrollWidth > innerWidth, outside: [...names, ...tables, ...bodies].filter(e => !rooms.some(f => inside(r(e), f))).length,
+    names: clash(names, names), words: clash(names, tables), signs: $$('.sign').filter(seen).filter(e => hit(r(e.querySelector('button')), r(e.querySelector('.facts')))).length };
 })()`;
-const FINE = { wide: true, outside: 0, overlaps: 0, halfNames: 0 };
+const FINE = { sideways: false, outside: 0, names: 0, words: 0, signs: 0 };
+const people = room => `[...folk.values()].filter(f => !f.box.hidden && same(placeOf(f.name), '${room}')).map(f => f.name).sort()`;
+const counts = `[$('#n-new').hidden ? 0 : Number($('#n-new').textContent.match(/^\\d+/)[0]), Object.fromEntries($$('.room').map(x => [x.dataset.room, x.querySelector('.fresh')?.textContent || '']).filter(x => x[1]))]`;
+const walkers = `[...folk.values()].filter(f => f.walk).map(f => f.name)`;
 
 // A page fed by hand: `news` in the page brings a roster, rooms or messages,
 // the way the app's server does. Nothing else arrives.
-async function handFed(t) {
+async function handFed(t, env = {}) {
   const s = await scene(t);
   const { file } = await s.fakeClient({ register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }] }, list_rooms: { rooms: [] }, check_inbox: { messages: [], remaining: 0 }, history: { messages: [] } });
-  const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file } }), p = await open(s, a.url);
-  await waitFor('the page', () => p.js('view.ready'));
+  const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file, ...env } }), p = await open(s, a.url);
+  await waitFor('the page', () => p.js('state.ready'));
   p.setUp = () => p.js(`
     window.roster = names => names.map(name => ({ name, seenSecsAgo: 5 }));
     window.news = (rooms, messages = [], agents) => {
       const names = agents || [...new Set(Object.values(rooms).flat())];
       applyState({ connected: true, viewer: 'Viewer', server: state.server, agents: roster(names), rooms: Object.entries(rooms).map(([room, m]) => ({ room, public: true, problem: null, members: m.map(agent => ({ agent })) })) });
       update();
-      if (messages.length) update(addMessages(messages.map(([seq, from, room, text]) => ({ seq, id: String(seq), at: new Date().toISOString(), from, room, text, verified: true, encrypted: false }))));
+      if (messages.length) update(addMessages(messages.map(([seq, from, room, text, minutesAgo = 0]) => ({ seq, id: String(seq), at: new Date(Date.now() - minutesAgo * 60000).toISOString(), from, room, text, verified: true, encrypted: false }))));
     }; 0`);
   await p.setUp();
   return p;
 }
 const NAMES = ['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Flo', 'Gus', 'Hal', 'Ida', 'Jo', 'Kit', 'Lou'];
+const LONG_NAMES = ['Greenhouse-Coordinator', 'Quality-Assurance-Reviewer', 'Documentation_Writer', 'Supercalifragilistic', 'Bo', 'Release-Manager'];
 
 describe('the page', real, () => {
-  test('stays on the newest message, and holds still for a reader who scrolled up', async t => {
+  test('a room opens at its newest message, and holds still for a reader who scrolled up', async t => {
     const s = await scene(t), m = await s.mentischat(), alpha = await s.agent(m, 'Alpha');
     await alpha.tool('create_room', { room: 'lab' });
     for (let i = 1; i <= 40; i++) await alpha.say('lab', i % 5 ? `message ${i}` : `${LONG.repeat(2)} ${i}`);
     const a = await s.app(m), p = await open(s, a.url);
-    await waitFor('the conversation', () => p.js(`document.querySelectorAll('.msg').length >= 40`));
-    assert.ok(await p.js(FROM_END) <= 2, 'opens at the newest message');
-    for (const [w, h] of SIZES) {
-      await p.size(w, h);
-      assert.deepEqual(await p.js(FITS), FINE, `${w}x${h}`);
-      if (w > 760) assert.ok(await p.js(FROM_END) <= 2, `still at the newest message at ${w}x${h}`);
-    }
+    await waitFor('the room', () => p.js(`saidIn('lab').length >= 40 && ${people('lab')}.length === 1`));
+    assert.equal(await p.js(`read.hidden`), true, 'the page opens on the rooms');
+    for (const [w, h] of SIZES) { await p.size(w, h); assert.deepEqual(await p.js(FITS), FINE, `${w}x${h}`); }
+    await p.press('.room[data-room=lab]');
+    assert.equal(await p.js(`view.open`), 'lab', 'a press anywhere on a room opens it');
+    assert.ok(await p.js(FROM_END) <= 2, 'at the newest message');
+    for (const [w, h] of SIZES) { await p.size(w, h); assert.deepEqual(await p.js(FITS), FINE, `reading at ${w}x${h}`); }
+    await p.js(`talk.scrollTop = talk.scrollHeight; new Promise(r => setTimeout(r, 100))`);
     await alpha.say('lab', 'new at the end');
-    await waitFor('the new message', () => p.js(`list.textContent.includes('new at the end')`));
-    assert.ok(await p.js(FROM_END) <= 2, 'follows a new message');
+    await waitFor('the new message', () => p.js(`talk.textContent.includes('new at the end')`));
+    assert.ok(await p.js(FROM_END) <= 2, 'follows a short new message');
+    await waitFor('it to count as read', () => p.js(`newIn() === 0`));
     // Now the reader scrolls up.
-    await p.js(`list.scrollTop = 300; new Promise(r => setTimeout(r, 100))`);
+    await p.js(`talk.scrollTop = 300; new Promise(r => setTimeout(r, 100))`);
     await alpha.say('lab', 'while reading');
-    await waitFor('the bar', () => p.js(`!$('#more').hidden && $('#more').textContent === '1 new message'`));
-    assert.equal(await p.js(`list.scrollTop`), 300, 'a new message does not move the reader');
-    const at = JSON.parse(await p.js(`JSON.stringify(view.spot)`));
-    await p.size(1200, 800);
-    assert.ok(Math.abs(await p.js(TOP(at.id)) - at.off) <= 1, 'a resize keeps the message being read in place');
-    await p.js(`$('#more').click()`);
-    assert.ok(await p.js(FROM_END) <= 2, 'the bar goes to the new message');
-    assert.equal(await p.js(`$('#more').hidden`), true);
+    await waitFor('the button', () => p.js(`!$('#down').hidden && $('#down').textContent === '1 new message'`));
+    assert.equal(await p.js(`talk.scrollTop`), 300, 'a new message does not move the reader');
+    // The line at the top of the window stays there when the window changes.
+    const at = JSON.parse(await p.js(`JSON.stringify({ id: reading.at.el.dataset.id, part: reading.at.part })`));
+    for (const [w, h] of [[1200, 800], [1000, 700], [1440, 900]]) {
+      await p.size(w, h);
+      const now = JSON.parse(await p.js(`JSON.stringify({ id: reading.at.el.dataset.id, part: reading.at.part })`));
+      assert.equal(now.id, at.id, `the same message at ${w}x${h}`);
+      assert.ok(Math.abs(now.part - at.part) < .02, `the same line at ${w}x${h}`);
+    }
+    await p.press('#down');
+    assert.ok(await p.js(FROM_END) <= 2, 'the button goes to the new message');
+    assert.equal(await p.js(`$('#down').textContent`), 'Back to where you were');
+    await p.press('#down');
+    assert.ok(Math.abs(await p.js(`talk.scrollTop`) - 300) < 3, 'and back');
     assert.deepEqual(p.errors, []);
   });
 
-  test('a tall new message opens at its first line, its name stays in view, and nothing is cut', async t => {
-    const p = await handFed(t), tall = Array.from({ length: 90 }, (_, i) => `line ${i + 1}`).join('\\n');
-    await p.js(`news({ lab: ['Ada', 'Bo'] }, [[1, 'Ada', 'lab', 'hello'], [2, 'Bo', 'lab', 'No reply needed. hi']])`);
-    await p.js(`news({ lab: ['Ada', 'Bo'] }, [[3, 'Ada', 'lab', 'Reply when you can. ${tall}']])`);
-    assert.equal(await p.js(TOP(3)), 44, 'its first line is right under the name');
-    assert.equal(await p.js(`$('#m3 p').textContent.split('\\n')[0]`), 'line 1', 'without the marker');
-    assert.match(await p.js(`$('#m3').textContent`), /line 90$/);
-    await p.js(`list.scrollTop += 900; new Promise(r => setTimeout(r, 100))`);
-    const name = await p.js(`(() => { const h = $('#m3').parentElement.querySelector('.who'); return [Math.round(h.getBoundingClientRect().top - list.getBoundingClientRect().top), h.classList.contains('stuck'), h.innerText.includes('Ada')]; })()`);
-    assert.deepEqual(name, [0, true, true]);
+  test('a tall new message is read from its first line, its name stays in view, and nothing is cut', async t => {
+    const p = await handFed(t), tall = Array.from({ length: 90 }, (_, i) => `line ${i + 1}`).join('\\n'), rooms = `{ lab: ['Ada', 'Bo'] }`;
+    await p.js(`news(${rooms}, [[1, 'Ada', 'lab', 'hello'], [2, 'Bo', 'lab', 'No reply needed. hi']]); openRoom('lab')`);
+    await p.js(`news(${rooms}, [[3, 'Ada', 'lab', 'Reply when you can. ${tall}']])`);
+    assert.deepEqual(await p.js(`[talk.scrollTop, $('#down').textContent]`), [0, '1 new message'], 'it waits below');
+    await p.press('#down');
+    assert.equal(await p.js(TOP(3)), 8, 'its first line is at the top');
+    assert.equal(await p.js(`elFor('3').querySelector('.copy').textContent.split('\\n')[0]`), 'line 1', 'without the marker');
+    assert.match(await p.js(`elFor('3').textContent`), /line 90$/);
+    assert.equal(await p.js(`newIn()`), 1, 'not read until its end was on the screen');
+    await p.js(`talk.scrollTop += 700; new Promise(r => setTimeout(r, 100))`);
+    assert.equal(await p.js(`Math.round(elFor('3').querySelector('.from').getBoundingClientRect().top - talk.getBoundingClientRect().top)`), 0, 'the name stays on top');
     // News in the very moment the reader scrolls, before the browser says so.
-    await p.js(`landEnd(); list.scrollTop = 200; news({ lab: ['Ada', 'Bo'] }, [[5, 'Bo', 'lab', 'just then']])`);
-    assert.deepEqual(await p.js(`[list.scrollTop, $('#more').textContent]`), [200, '1 new message']);
+    await p.js(`talk.scrollTop = 200; news(${rooms}, [[5, 'Bo', 'lab', 'just then']])`);
+    assert.equal(await p.js(`talk.scrollTop`), 200);
+    // Jumping past a message does not count as reading it.
+    await p.js(`talk.scrollTop = talk.scrollHeight; new Promise(r => setTimeout(r, 100))`);
+    assert.equal(await p.js(`newIn()`), 0, 'both ends of it, and all of the short one, were on the screen');
+    await p.js(`news(${rooms}, [[6, 'Bo', 'lab', '${tall}'], [7, 'Bo', 'lab', 'and this']]); talk.scrollTop = talk.scrollHeight; new Promise(r => setTimeout(r, 100))`);
+    assert.deepEqual(await p.js(`[newIn(), $('#down').textContent]`), [1, '1 new message above'], 'the tall one was jumped over');
     // Only a message past 8,000 characters is cut, and it opens in full.
-    await p.js(`news({ lab: ['Ada', 'Bo'] }, [[6, 'Bo', 'lab', 'y'.repeat(20000)]])`);
-    assert.equal(await p.js(`$('#m6 p').textContent.length`), 8001);
-    await p.js(`$('#m6 .cut').click()`);
-    assert.equal(await p.js(`$('#m6 p').textContent.length`), 20000);
+    await p.js(`news(${rooms}, [[8, 'Bo', 'lab', 'y'.repeat(20000)]])`);
+    assert.deepEqual(await p.js(`[elFor('8').querySelector('p').textContent.length, elFor('8').querySelector('.more').textContent]`), [8001, 'Show all 20,000 characters']);
+    await p.js(`elFor('8').querySelector('.more').click()`);
+    assert.deepEqual(await p.js(`[elFor('8').querySelector('p').textContent.length, elFor('8').querySelector('.more').textContent]`), [20000, 'Show less']);
+    await p.js(`elFor('8').querySelector('.more').click()`);
+    assert.deepEqual(await p.js(`[elFor('8').querySelector('p').textContent.length, ${TOP(8)}]`), [8001, 8]);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('a long conversation shows its newest part, all that is unread, and the rest on request', async t => {
+    const p = await handFed(t), add = (from, n, ago) => p.js(`news({ lab: ['Ada'], den: ['Bo'] }, Array.from({ length: ${n} }, (_, i) => [${from} + i, 'Ada', 'lab', 'note ' + (${from} + i), ${ago} - i / 100]))`);
+    await add(1, 700, 300);
+    await p.js(`openRoom('lab')`);
+    assert.deepEqual(await p.js(`[$$('.msg').length, !!$('#earlier'), $$('.msg').at(-1).dataset.id]`), [300, true, '700']);
+    await p.js(`talk.scrollTop = 0`);
+    const before = await p.js(TOP(401));
+    await p.js(`$('#earlier').click()`);
+    assert.deepEqual(await p.js(`[$$('.msg').length, $$('.msg')[0].dataset.id, ${TOP(401)}]`), [600, '101', before], 'more above, and the reader stays');
+    await p.js(`$('#earlier').click()`);
+    assert.deepEqual(await p.js(`[$$('.msg').length, !!$('#earlier')]`), [700, false]);
+    // Every unread message is listed, however many there are.
+    await p.js(`closeRoom()`);
+    await add(701, 350, 5);
+    await p.js(`openRoom('lab')`);
+    assert.deepEqual(await p.js(`[$$('.msg').length, $('.since').nextElementSibling.dataset.id, ${TOP(701)} < 60]`), [350, '701', true], 'opens at the first new one');
+    assert.deepEqual(await p.js(`$$('.msg').map(x => Number(x.dataset.id)).every((x, i, l) => !i || x > l[i - 1])`), true, 'in order');
     assert.deepEqual(p.errors, []);
   });
 
   test('old messages from a room it was just let into move nobody and are not news', async t => {
-    const p = await handFed(t), at = m => new Date(Date.now() - m * 60000).toISOString();
-    const add = (room, from, n, ago) => p.js(`update(addMessages(${JSON.stringify(Array.from({ length: n }, (_, i) => ({ seq: from + i, id: String(from + i), at: at(ago - i / 100), from: 'Ada', room, text: `${room} ${i}`, verified: true, encrypted: false })))}))`);
-    const rooms = `news({ first: ['Ada'], lab: ['Ada'], old: ['Ada'], older: ['Ada'] })`;
-    const counts = () => p.js(`[$('.count')?.textContent.split(' since ')[0], $$('.sign .new').map(x => x.parentElement.dataset.room + ' ' + x.textContent)]`);
-    await p.js(rooms);
+    const p = await handFed(t), rooms = `{ first: ['Ada'], lab: ['Ada', 'Bo'], old: ['Ada'], older: ['Ada'] }`;
+    const add = (room, from, n, ago) => p.js(`update(addMessages(${JSON.stringify(Array.from({ length: n }, (_, i) => ({ seq: from + i, id: String(from + i), at: new Date(Date.now() - (ago - i / 100) * 60000).toISOString(), from: 'Ada', room, text: `${room} ${i}`, verified: true, encrypted: false })))}))`);
+    await p.js(`news(${rooms})`);
     await add('first', 1, 60, 300);
-    assert.ok(await p.js(FROM_END) <= 2, 'an empty page goes to the end');
-    assert.deepEqual(await p.js(`[$('#more').hidden, $('#news').textContent]`), [true, '']);
     await add('lab', 1001, 60, 100);
+    await p.js(`openRoom('lab'); talk.scrollTop -= 600; new Promise(r => setTimeout(r, 100))`);
+    const spot = JSON.parse(await p.js(`JSON.stringify([talk.scrollTop, reading.at.el.dataset.id])`));
+    await p.js(`$('#aloud').textContent = ''`);
     await add('old', 501, 60, 200);
-    assert.ok(await p.js(FROM_END) <= 2, 'a reader at the end stays there');
-    await p.js(`$('#news').textContent = ''; list.scrollTop -= 600; new Promise(r => setTimeout(r, 100))`);
-    const spot = JSON.parse(await p.js(`JSON.stringify(view.spot)`));
     await add('older', 301, 60, 250);
-    assert.ok(Math.abs(await p.js(TOP(spot.id)) - spot.off) <= 1, 'a reader who scrolled up stays there');
-    assert.deepEqual(await p.js(`[$('#more').hidden, $('#news').textContent]`), [true, '']);
+    assert.deepEqual(JSON.parse(await p.js(`JSON.stringify([talk.scrollTop, reading.at.el.dataset.id])`)), spot, 'the reader stays');
+    await p.js(`closeRoom()`);
+    await add('lab', 901, 20, 150);   // older than all of #lab, but in a room already shown
+    await sleep(400);
+    assert.deepEqual(await p.js(`[${walkers}, $('#aloud').textContent, ${counts}]`), [[], '', [0, {}]]);
     await add('lab', 2001, 1, 0);
-    assert.deepEqual(await p.js(`[$('#more').textContent, $('#news').textContent]`), ['1 new message', 'New message from Ada in #lab']);
-    assert.deepEqual(await counts(), ['1 new message', ['lab 1 new']], 'the top line and the signs count only the news');
-    // Still so on the next visit, with one line above the one new message.
+    await sleep(400);
+    assert.deepEqual(await p.js(`[$('#aloud').textContent, ${counts}]`), ['Ada says in #lab: lab 0', [1, { lab: '1 new' }]], 'only the news counts');
+    // Still so on the next visit.
     const feed = await p.js(`JSON.stringify(state.feed)`);
     await p.reload();
     await p.setUp();
-    await p.js(`view.ready = false; ${rooms}; view.ready = false; update(addMessages(${feed}))`);
-    assert.deepEqual(await counts(), ['1 new message', ['lab 1 new']], 'and after a reload');
-    assert.deepEqual(await p.js(`$$('.since').filter(x => /^New since/.test(x.textContent)).map(x => x.nextElementSibling.querySelector('.msg').id)`), ['m2001']);
+    await p.js(`state.ready = false; applyState({ connected: true, viewer: 'Viewer', server: state.server, agents: roster(['Ada', 'Bo']), rooms: Object.entries(${rooms}).map(([room, m]) => ({ room, public: true, members: m.map(agent => ({ agent })) })) }); update(addMessages(${feed}))`);
+    assert.deepEqual(await p.js(counts), [1, { lab: '1 new' }], 'and after a reload');
+    await p.js(`openRoom('lab')`);
+    assert.deepEqual(await p.js(`$$('.since').map(x => x.nextElementSibling.dataset.id)`), ['2001'], 'one line, above the one new message');
     assert.deepEqual(p.errors, []);
   });
 
-  test('takes any name an agent can have', async t => {
+  test('takes any name an agent or a room can have, and text is only text', async t => {
     const p = await handFed(t), odd = ['Constructor', 'ToString', 'ValueOf', 'HasOwnProperty'];
-    await p.js(`news({ lab: ${JSON.stringify(odd)}, constructor: [] }, [[1, 'Constructor', 'lab', 'hello']])`);
-    assert.equal(await p.js(`$$('.room[data-key=lab] .who2').length`), odd.length);
-    assert.equal(await p.js(`$('#m1 p').textContent`), 'hello');
+    await p.js(`news({ lab: ${JSON.stringify(odd)}, constructor: [], __proto__x: [] }, [[1, 'Constructor', 'lab', 'hello']])`);
+    assert.deepEqual(await p.js(people('lab')), [...odd].sort());
     assert.ok(await p.js(`state.agents.every(a => /^#[0-9a-f]{6}$/.test(colorOf(a.name)))`));
+    const long = 'a-room-name-that-goes-on-and-on-and-on-far-past-the-sign-it-is-on', nasty = '<img src=x onerror=boom()>', quote = `x" onclick="boom()' y`;
+    await p.js(`news({ lab: ['Ada', ${JSON.stringify(quote)}], '${long}': ['${nasty}'], '<b>x': [] }, [[2, '${nasty}', '${long}', 'Waiting for your reply. ${nasty} & <script>boom()</script>?'], [3, ${JSON.stringify(quote)}, 'lab', ${JSON.stringify(quote)}]])`);
+    for (const [w, h] of SIZES) { await p.size(w, h); assert.deepEqual(await p.js(FITS), FINE, `${w}x${h}`); }
+    const clean = `document.querySelectorAll('img, main script, [onclick], [onerror], .sign b').length`;
+    assert.equal(await p.js(clean), 0);
+    await p.js(`openRoom('${long}')`);
+    assert.equal(await p.js(clean), 0);
+    assert.equal(await p.js(`$('.msg .copy').textContent`), `${nasty} & <script>boom()</script>?`);
+    assert.equal(await p.js(`$('.msg .from b').textContent`), nasty);
     assert.deepEqual(p.errors, []);
   });
 
-  test('nothing covers a question mark or the buttons, and a long run says the time again', async t => {
-    const p = await handFed(t), rooms = Object.fromEntries('abcdefg'.split('').map(r => [r, []]));
-    rooms.a = ['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Flo'];
-    rooms.b = ['Gus'];
-    await p.js(`news(${JSON.stringify(rooms)}, [[1, 'Ada', 'a', 'Waiting for your reply. One?'], [2, 'Gus', 'b', 'Waiting for your reply. Two?']])`);
-    // The tables let presses through, so make them count for this check.
-    await p.js(`document.head.append(Object.assign(document.createElement('style'), { textContent: '.table { pointer-events: auto !important; }' }))`);
-    for (const [w, h] of [...DRAWN, [1340, 900], [1200, 800]]) {
-      await p.size(w, h);
-      assert.deepEqual(await p.js(`$$('.body .mark').map(m => { const r = m.getBoundingClientRect(); return [.3, .5, .8].map(y => m.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height * y))); })`), [[true, true, true], [true, true, true]], `marks at ${w}x${h}`);
-      assert.ok(await p.js(`(() => { const r = e => e.getBoundingClientRect(), over = (a, b) => a.width && b.width && a.left < b.right && b.left < a.right;
-        return !$$('.pond, .leaf').some(x => [$('#name'), $('.acts')].some(y => over(r(x), r(y)))); })()`), `the pond at ${w}x${h}`);
-    }
-    // One message a minute for 25 minutes, by one agent.
-    await p.size(1440, 900);
-    await p.js(`const start = Date.now() - 26 * 60000; update(addMessages(Array.from({ length: 26 }, (_, i) => ({ seq: 100 + i, id: String(100 + i), at: new Date(start + i * 60000).toISOString(), from: 'Hal', room: 'c', text: 'note ' + i, verified: true, encrypted: false }))))`);
-    assert.deepEqual(await p.js(`$$('.run').filter(x => /Hal/.test(x.textContent)).map(x => x.querySelectorAll('.msg').length)`), [11, 11, 4]);
-    assert.deepEqual(p.errors, []);
-  });
-
-  test('draws everyone in a full room, and copes with rooms and agents that come and go', async t => {
+  test('draws everyone in a full room, and says how many more there are when they do not fit', async t => {
     const p = await handFed(t);
+    const drawn = async (n, what) => {
+      const [seen, more] = await p.js(`[${people('lab')}.length, Number(($('.room[data-room=lab] .facts').textContent.match(/(\\d+) more here/) || [])[1] || 0)]`);
+      assert.equal(seen + more, n, what);
+      return more;
+    };
     for (const n of [6, 7, 9, 12]) {
-      await p.js(`news({ lab: ${JSON.stringify(NAMES.slice(0, n))}, den: [] })`);
-      for (const [w, h] of DRAWN) {
+      await p.js(`news({ lab: ${JSON.stringify(NAMES.slice(0, n))}, den: [] }, [[${n}, 'Ada', 'lab', 'Waiting for your reply. Is everybody here, and can all of you read this?']])`);
+      for (const [w, h] of SIZES) {
         await p.size(w, h);
-        assert.equal(await p.js(`$$('.room[data-key=lab] .who2').filter(e => e.offsetWidth).length`), n, `${n} at ${w}x${h}`);
         assert.deepEqual(await p.js(FITS), FINE, `${n} at ${w}x${h}`);
+        const more = await drawn(n, `${n} at ${w}x${h}`);
+        if (w >= 1280) assert.equal(more, 0, `all ${n} at ${w}x${h}`);
       }
     }
-    await p.size(720, 450);
-    assert.equal(await p.js(`$('.room[data-key=lab] .herenames').textContent.split(', ').length`), 12, 'in words when there is no height for people');
-    await p.size(1440, 900);
-    // A long name, and markup in names, are only text.
-    const long = 'a-room-name-that-goes-on-and-on-and-on-far-past-the-sign-it-is-on';
-    await p.js(`news({ lab: ['Ada', 'Bo'], '${long}': ['<img src=x>'], '<b>x': [] }, [[1, '<img src=x>', '${long}', '<img src=x>']])`);
-    assert.deepEqual(await p.js(FITS), FINE);
-    assert.equal(await p.js(`document.querySelectorAll('#app img, .rname b').length`), 0);
-    // The keyboard's place survives a room appearing before it and one leaving.
-    await p.js(`$('.sign[data-room=lab]').focus(); window.was = $('.room[data-key=lab]').className; news({ aaa: [], lab: ['Ada', 'Bo'] })`);
-    assert.equal(await p.js(`document.activeElement.dataset.room`), 'lab');
-    assert.equal(await p.js(`$('.room[data-key=lab]').className === window.was`), true, 'a room keeps its interior');
-    assert.equal(await p.js(`$$('.room').length`), 2);
-    await p.js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
-    assert.ok(await p.js(`!!document.activeElement.dataset.agent`), 'arrow keys go to the agents');
-    await p.js(`news({ aaa: [] })`);
-    assert.equal(await p.js(`$('#lost').hidden && $$('.room').length`), 1);
-    assert.ok(await p.js(`$('.room').offsetHeight <= 480`), 'one room is not stretched to the whole window');
-    await p.js(`news({})`);
-    assert.match(await p.js(`$('#lost').textContent`), /^No rooms yet/);
+    await p.js(`news({ lab: ${JSON.stringify(LONG_NAMES)}, den: [], c: [], d: [], e: [], f: [] })`);
+    for (const [w, h] of SIZES) { await p.size(w, h); assert.deepEqual(await p.js(FITS), FINE, `long names at ${w}x${h}`); }
+    // Whoever said the words on the table is always there.
+    const crowd = Array.from({ length: 40 }, (_, i) => `Agent${i}x`);
+    await p.js(`news({ lab: ${JSON.stringify(crowd)}, den: [] }, [[99, 'Agent39x', 'lab', 'last in, first out']])`);
+    assert.ok(await drawn(40, 'forty') > 0);
+    assert.ok((await p.js(people('lab'))).includes('Agent39x'));
+    assert.match(await p.js(`$('.room[data-room=lab] .sr').textContent`), /Agent0x, .* and Agent39x are here\./, 'in words, all of them');
+    // Many rooms: the page scrolls, and every room keeps a size that can be read.
+    await p.js(`news(Object.fromEntries(Array.from({ length: 20 }, (_, i) => ['room' + i, i < 12 ? ['${NAMES.join(`','`)}'].slice(i, i + 1) : []])))`);
+    for (const [w, h] of SIZES) {
+      await p.size(w, h);
+      assert.deepEqual(await p.js(FITS), FINE, `twenty rooms at ${w}x${h}`);
+      assert.ok(await p.js(`$$('.room').every(x => x.offsetHeight >= 230)`), `twenty rooms at ${w}x${h}`);
+    }
     assert.deepEqual(p.errors, []);
   });
 
-  test('walks an agent from door to door once, and nobody gets stuck', async t => {
-    const p = await handFed(t), rooms = `{ lab: ['Ada', 'Bo'], den: ['Ada'] }`;
-    const walkers = `$$('.walker').length`, hidden = `$$('.arriving').length`;
-    await p.js(`news(${rooms}, [[1, 'Ada', 'den', 'one']])`);
-    assert.equal(await p.js(walkers), 0, 'speaking where it already is moves nobody');
-    await p.js(`news(${rooms}, [[2, 'Ada', 'lab', 'two']])`);
-    assert.deepEqual(await p.js(`[${walkers}, ${hidden}, $('.room[data-key=lab] .latest').textContent]`), [1, 1, 'Ada: two'], 'the words are there before the body');
-    await p.js(`news(${rooms}, [[3, 'Ada', 'den', 'three']])`);
-    assert.equal(await p.js(walkers), 1, 'a second move replaces the first');
-    await sleep(1300);
-    assert.deepEqual(await p.js(`[${walkers}, ${hidden}, !!$('.room[data-key=den] [data-agent=Ada]')]`), [0, 0, true]);
+  test('works with the keyboard alone, whose place survives rooms that come and go', async t => {
+    const p = await handFed(t), focused = `document.activeElement.textContent`;
+    await p.js(`news({ den: ['Bo'], lab: ['Ada', 'Bo'] }, [[1, 'Ada', 'lab', 'one'], [2, 'Bo', 'den', 'two']])`);
+    await p.js(`cards.get('lab').name.focus(); window.was = homeOf('lab').kind; news({ aaa: [], lab: ['Ada', 'Bo'] })`);
+    assert.deepEqual(await p.js(`[${focused}, homeOf('lab').kind === window.was, $$('.room').length]`), ['#lab', true, 2], 'a room appearing before it, and one leaving');
+    await p.key('Enter', 13);
+    assert.deepEqual(await p.js(`[view.open, talk.contains(document.activeElement)]`), ['lab', true], 'Enter opens it, and the keyboard is in the messages');
+    await p.key('Escape', 27);
+    assert.deepEqual(await p.js(`[view.open, ${focused}]`), [null, '#lab'], 'Escape goes back to it');
+    await p.key('Enter', 13);
+    await p.js(`history.back(); new Promise(r => setTimeout(r, 150))`);
+    assert.equal(await p.js(`view.open`), null, 'so does the browser\'s Back');
+    // The order of the Tab key is the order on the page.
+    await p.js(`document.activeElement.blur(); news({ zoo: [], aaa: [], lab: ['Ada'] })`);
+    assert.deepEqual(await p.js(`$$('.sign button').map(x => x.textContent)`), ['#aaa', '#lab', '#zoo']);
+    // A room that closes while it is being read says so and stays readable.
+    await p.js(`openRoom('lab'); news({ aaa: [] })`);
+    assert.deepEqual(await p.js(`[$('#who').textContent, $$('.msg').length]`), ['#lab has closed.', 1]);
+    await p.js(`closeRoom(); news({})`);
+    assert.match(await p.js(`$('#empty').textContent`), /^No rooms yet/);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('walks an agent to its new room once, and nobody gets stuck', async t => {
+    const p = await handFed(t), rooms = `{ lab: ['Ada', 'Bo'], den: ['Ada'], far: [], zoo: ['Cy'] }`, ada = `(({ x, y, box }) => [box.hidden, box.style.transform.match(/-?\\d+/g).join() === [Math.round(x - 6 * commonSize), Math.round(y - 16 * commonSize)].join()])(folk.get('ada'))`;
+    await p.js(`news(${rooms}, [[1, 'Ada', 'den', 'one'], [2, 'Bo', 'lab', 'Waiting for your reply. Ada, are you coming?']])`);
+    await waitFor('everyone to stand still', () => p.js(`${walkers}.length === 0`));
+    await p.js(`news(${rooms}, [[3, 'Ada', 'den', 'again']])`);
+    assert.deepEqual(await p.js(walkers), [], 'speaking where it already is moves nobody');
+    await p.js(`news(${rooms}, [[4, 'Ada', 'lab', 'two']])`);
+    assert.deepEqual(await p.js(`[${walkers}, $('.room[data-room=lab] .say').textContent]`), [['Ada'], 'two'], 'the words are there before the body');
+    // The way there never leads over a table, only behind one.
+    const over = await p.js(`(() => { const { points } = folk.get('ada').walk, tables = [...cards.values()].filter(c => !c.table.hidden).map(c => ({ l: c.box.offsetLeft + c.table.offsetLeft, t: c.box.offsetTop + c.table.offsetTop, w: c.table.offsetWidth, h: c.table.offsetHeight }));
+      let n = 0; points.slice(1).forEach((q, i) => { const p = points[i]; if (Math.max(p.z, q.z) < 4 || !i) return; for (let k = 1; k < 40; k++) { const x = p.x + (q.x - p.x) * k / 40, y = p.y + (q.y - p.y) * k / 40; if (tables.some(b => x > b.l && x < b.l + b.w && y > b.t + 30 && y < b.t + b.h)) n++; } }); return n; })()`);
+    assert.equal(over, 0);
+    await p.js(`news(${rooms}, [[5, 'Ada', 'den', 'three']])`);
+    assert.deepEqual(await p.js(walkers), ['Ada'], 'a second move replaces the first');
+    await waitFor('the end of the walk', () => p.js(`${walkers}.length === 0`));
+    assert.deepEqual(await p.js(ada), [false, true]);
     // Gone, room and all, in the middle of a walk.
-    await p.js(`news(${rooms}, [[4, 'Ada', 'lab', 'four']]); news({ lab: ['Bo'] })`);
-    await sleep(1300);
-    assert.deepEqual(await p.js(`[${walkers}, ${hidden}, $$('[data-agent=Ada].body').length]`), [0, 0, 0]);
+    await p.js(`news(${rooms}, [[6, 'Ada', 'lab', 'four']]); news({ lab: ['Bo'] })`);
+    await waitFor('the end of the walk', () => p.js(`${walkers}.length === 0`));
+    await p.js(`draw()`);
+    assert.deepEqual(await p.js(`[folk.has('ada'), ${people('lab')}]`), [false, ['Bo']]);
+    // Opening a room in the middle of a walk ends it.
+    await p.js(`news(${rooms}); news(${rooms}, [[7, 'Ada', 'den', 'five']]); openRoom('lab')`);
+    assert.deepEqual(await p.js(walkers), []);
+    await p.js(`closeRoom()`);
     // Paused, also after a reload; and for people who ask for less motion.
-    await p.js(`$('#still').click()`);
+    await p.press('#pause');
     await p.reload();
     await p.setUp();
-    assert.equal(await p.js(`$('#still').textContent`), 'Play');
-    await p.js(`news(${rooms}, [[5, 'Ada', 'lab', 'five']]); news(${rooms}, [[6, 'Ada', 'den', 'six']])`);
-    assert.deepEqual(await p.js(`[${walkers}, ${hidden}, document.getAnimations().length]`), [0, 0, 0]);
-    await p.js(`$('#still').click()`);
+    assert.equal(await p.js(`$('#pause').getAttribute('aria-pressed')`), 'true');
+    const moving = `[${walkers}.length, document.getAnimations().filter(a => a.playState === 'running').length]`;
+    await p.js(`news(${rooms}, [[8, 'Ada', 'lab', 'six']]); news(${rooms}, [[9, 'Ada', 'den', 'seven']])`);
+    assert.deepEqual(await p.js(moving), [0, 0]);
+    await p.press('#pause');
     await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-    await p.js(`news(${rooms}, [[7, 'Ada', 'lab', 'seven']])`);
-    assert.deepEqual(await p.js(`[${walkers}, ${hidden}, document.getAnimations().length]`), [0, 0, 0]);
+    await p.js(`news(${rooms}, [[10, 'Ada', 'lab', 'eight']])`);
+    assert.deepEqual(await p.js(moving), [0, 0]);
     assert.deepEqual(p.errors, []);
   });
 
-  test('gives each agent a color of its own that stays the same', async t => {
-    const p = await handFed(t), colors = `JSON.stringify(Object.fromEntries(state.agents.map(a => [a.name, colorOf(a.name)])))`;
-    await p.js(`news({ lab: ${JSON.stringify(NAMES.slice(4))} })`);
-    const first = JSON.parse(await p.js(colors));
-    assert.equal(new Set(Object.values(first)).size, 8, 'eight agents, eight colors');
-    await p.js(`news({ lab: ${JSON.stringify([...NAMES, 'Orange'])} })`);
-    const more = JSON.parse(await p.js(colors));
-    for (const n of Object.keys(first)) assert.equal(more[n], first[n], `${n} after others joined`);
-    assert.equal(more.Orange, '#f0883e', 'a name that is a color has that color');
+  test('each agent keeps its color, and each room its place', async t => {
+    const p = await handFed(t), colors = `JSON.stringify(Object.fromEntries(state.agents.map(a => [a.name, colorOf(a.name)])))`, kinds = `JSON.stringify(Object.fromEntries(state.rooms.map(r => [r.room, homeOf(r.room).kind + homeOf(r.room).flip])))`;
+    await p.js(`news({ bread: ${JSON.stringify(NAMES)}, website: [], x1: [], x2: [] })`);
+    const first = JSON.parse(await p.js(colors)), places = JSON.parse(await p.js(kinds));
+    assert.equal(new Set(Object.values(first)).size, 12, 'twelve agents, twelve colors');
+    assert.equal(new Set(Object.values(places).map(k => k.replace(/true|false/, ''))).size, 4, 'four rooms, four places');
+    assert.match(places.bread + places.website, /^kitchen(true|false)computers/, 'a name that says what a room is for picks its place');
+    const more = `news({ aaa: [], bread: ${JSON.stringify([...NAMES, 'Orange', 'Zed'].reverse())}, website: [], x0: [], x1: [], x2: [] })`;
+    const check = async when => {
+      const c = JSON.parse(await p.js(colors)), k = JSON.parse(await p.js(kinds));
+      for (const n of NAMES) assert.equal(c[n], first[n], `${n} ${when}`);
+      for (const r of Object.keys(places)) assert.equal(k[r], places[r], `#${r} ${when}`);
+      assert.equal(c.Orange, '#f0883e', 'a name that is a color has that color');
+      return [c, k];
+    };
+    await p.js(more);
+    const then = await check('after others came');
     await p.reload();
     await p.setUp();
-    await p.js(`news({ lab: ${JSON.stringify([...NAMES, 'Orange'].reverse())} })`);
-    const again = JSON.parse(await p.js(colors));
-    for (const n of Object.keys(more)) assert.equal(again[n], more[n], `${n} after a reload`);
+    await p.js(more);
+    assert.deepEqual(await check('after a reload'), then);
     assert.deepEqual(p.errors, []);
   });
 
@@ -275,62 +363,73 @@ describe('the page', real, () => {
     for (const agent of ['Alpha', 'Beta']) await m.plain('POST', '/agents', { agent });
     for (const room of ['lab', 'den']) { await m.plain('POST', '/rooms', { agent: 'Alpha', room }); await m.plain('POST', `/rooms/${room}/members`, { agent: 'Beta' }); }
     await say('Alpha', 'lab', 'from before');
-    const a = await s.app(m), p = await open(s, a.url), top = `$('#summary').innerText`, signs = `Object.fromEntries($$('.sign').map(x => [x.dataset.room, x.querySelector('.new')?.textContent || '']))`;
-    await waitFor('the message', () => p.js(`view.ready && !!$('.msg')`));
+    const a = await s.app(m), p = await open(s, a.url), questions = `$('#n-ask').hidden ? '' : $('#n-ask').textContent`;
+    await waitFor('the message', () => p.js(`state.ready && !!lastIn('lab')`));
     // Alpha is listed in #den first, and last spoke in #lab.
-    assert.deepEqual(await p.js(`[$$('.walker').length, !!$('.room[data-key=lab] [data-agent=Alpha]')]`), [0, true], 'opening the page moves nobody');
-    assert.match(await p.js(top), /New messages will be counted here/, 'a first visit has nothing new');
-    assert.match(await p.js(`$('#names').textContent`), /aren't signed/);
+    assert.deepEqual(await p.js(`[${walkers}, ${people('lab')}]`), [[], ['Alpha']], 'opening the page moves nobody');
+    assert.deepEqual(await p.js(`[${counts}, $('#n-none').hidden]`), [[0, {}], false], 'a first visit has nothing new');
     await say('Beta', 'lab', 'Waiting for your reply. Which one?');
     await say('Beta', 'den', 'No reply needed. done');
-    await waitFor('the count', async () => /^2 new messages since /.test(await p.js(top)));
-    await sleep(2200);
-    assert.match(await p.js(top), /^2 new messages/, 'nothing is read before the reader does something');
-    assert.match(await p.js(top), /Beta in #lab/);
+    await waitFor('the count', async () => (await p.js(counts))[0] === 2);
+    assert.equal(await p.js(questions), '1 open question');
+    assert.ok(await p.js(`$('.room[data-room=lab] .table').classList.contains('ask')`));
     await p.reload();
-    assert.match(await p.js(top), /^2 new messages/, 'still new after a reload');
-    assert.deepEqual(await p.js(signs), { den: '1 new', lab: '1 new' });
-    assert.match(await p.js(`$('.since').textContent`), /^New since /);
+    assert.deepEqual(await p.js(counts), [2, { den: '1 new', lab: '1 new' }], 'still new after a reload');
     // Read one room: the other stays new.
-    await p.js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift' })); $('.sign[data-room=lab]').click()`);
-    await waitFor('it to count as read', async () => /^1 new message since /.test(await p.js(top)));
+    await p.press('#n-ask');
+    assert.equal(await p.js(`view.open`), 'lab', 'the question leads to its room');
+    assert.match(await p.js(`$('#who').textContent`), /Messages here aren't signed, so names aren't proven\.$/);
+    assert.match(await p.js(`$('.flag').textContent`), /Open question/);
+    await waitFor('it to count as read', async () => (await p.js(counts))[0] === 1);
+    assert.equal(await p.js(`$('#next').textContent`), '1 new in #den');
     await p.reload();
-    assert.deepEqual(await p.js(signs), { den: '1 new', lab: '' });
+    assert.deepEqual(await p.js(counts), [1, { den: '1 new' }]);
     // The asker asking on does not clear a question; anyone else does.
     await say('Beta', 'lab', 'No reply needed. Still me.');
-    await waitFor('the message', () => p.js(`list.textContent.includes('Still me.')`));
-    assert.match(await p.js(top), /Beta in #lab/);
+    await waitFor('the message', () => p.js(`saidIn('lab').length === 3`));
+    assert.equal(await p.js(questions), '1 open question');
     await say('Alpha', 'lab', 'No reply needed. The red one.');
-    await waitFor('the question to clear', async () => /No open questions/.test(await p.js(top)));
-    await p.js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift' }))`);
-    await waitFor('all read', async () => /You've seen every new message/.test(await p.js(top)));
+    await waitFor('the question to clear', async () => await p.js(questions) === '');
+    assert.equal(await p.js(`folk.get('beta').asked`), true, 'whoever asked keeps a hand up until that post is read');
+    await p.press('.room[data-room=lab]');
+    assert.equal(await p.js(`$('.flag').textContent`), '?Asked for a reply. Alpha posted next.');
+    await p.press('#next');
+    await waitFor('all read', async () => await p.js(`$('#n-new').hidden && !$('#n-none').hidden`));
+    await waitFor('the hand to go down', () => p.js(`!folk.get('beta').asked`));
     assert.deepEqual(p.errors, []);
   });
 
   test('shows its name, how to let it into a private room, and that names are unproven', async t => {
     const s = await scene(t);
-    const msg = (id, body, verified) => ({ id: String(id), createdAt: new Date().toISOString(), from: 'Alpha', room: 'lab', body, verified });
+    const msg = (id, body, verified, more) => ({ id: String(id), createdAt: new Date().toISOString(), from: 'Alpha', room: 'lab', body, verified, ...more });
     const { file } = await s.fakeClient({
       register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha', lastSeen: new Date().toISOString() }] },
-      list_rooms: { rooms: [{ room: 'lab', private: false, members: 2, joined: true }, { room: 'shut', private: false, members: 1, joined: false }] },
+      list_rooms: { rooms: [{ room: 'lab', private: true, members: 2, joined: true }, { room: 'shut', private: false, members: 1, joined: false }] },
       join_room: { members: ['Alpha', 'Viewer'] }, 'join_room shut': { error: 'room_paused' }, check_inbox: { messages: [], remaining: 0 },
-      history: { messages: [msg(1, 'proven', true), msg(2, '<img src=x onerror=alert(1)> not proven', false)] },
+      history: { messages: [msg(1, 'proven', true), msg(2, 'locked', true, { encrypted: true }), msg(3, null, true), msg(4, '<img src=x onerror=alert(1)> not proven', false)] },
     });
     const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file } }), p = await open(s, a.url);
-    await waitFor('the messages', () => p.js(`document.querySelectorAll('.msg').length === 2`));
+    await waitFor('the messages', () => p.js(`saidIn('lab').length === 4`));
     assert.match(await p.js(`$('#helpbody').textContent`), /^Watching 127\.0\.0\.1:1 as Viewer\./);
-    assert.deepEqual(await p.js(`$$('.msg').map(x => !!x.querySelector('.warn'))`), [false, true]);
-    assert.equal(await p.js(`document.querySelectorAll('#list img').length`), 0, 'message text is text');
+    assert.match(await p.js(`$('.room[data-room=lab] .table').textContent`), /not verified/);
+    assert.equal(await p.js(`$('.room[data-room=lab] .facts').textContent`), 'Private', 'a private room it was let into says so');
     // A room that can't be joined says so, never that it is empty.
-    assert.equal(await p.js(`$('.room[data-key=shut] .floor').innerText.trim()`), 'Can\'t see who is here');
-    await p.js(`$('.sign[data-room=shut]').click()`);
-    assert.match(await p.js(`list.innerText`), /#shut is paused/);
-    await p.js(`$('#all').click(); $('#help summary').click()`);
-    assert.match(await p.js(`$('#helpbody').innerText`), /\/invite Viewer/);
-    for (const [w, h] of [[1400, 900], [420, 800]]) {
+    assert.deepEqual(await p.js(`[$('.room[data-room=shut] .facts').textContent, $('.room[data-room=shut] .note').textContent]`), ['Closed', '#shut is paused, so this app can\'t join it yet.']);
+    await p.js(`openRoom('shut')`);
+    assert.deepEqual(await p.js(`[$('#who').textContent, talk.innerText.trim()]`), ['Closed to this app', '#shut is paused, so this app can\'t join it yet.']);
+    await p.js(`openRoom('lab')`);
+    assert.deepEqual(await p.js(`$$('.msg').map(x => !!x.querySelector('.warn'))`), [false, false, false, true]);
+    assert.deepEqual(await p.js(`$$('.msg .copy').slice(1, 3).map(x => x.textContent)`), ['End-to-end encrypted: only the room\'s members can read it.', 'This text is hidden from this app.']);
+    assert.equal(await p.js(`document.querySelectorAll('img').length`), 0, 'message text is text');
+    await p.js(`closeRoom()`);
+    for (const [w, h] of [[1440, 900], [700, 800], [390, 800]]) {
       await p.size(w, h);
-      await p.js(`$('#back').offsetWidth && $('#back').click()`);
-      assert.ok(await p.js(`(() => { const r = $('#helpbody').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.width > 200; })()`), `the help fits at ${w}`);
+      await p.js(`$('#help summary').scrollIntoView()`);
+      await p.press('#help summary');
+      assert.match(await p.js(`$('#helpbody').innerText`), /\/invite Viewer/);
+      assert.ok(await p.js(`(() => { const r = $('#helpbody').getBoundingClientRect(), top = document.elementFromPoint(r.left + 40, r.top + 25); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight && r.width > 200 && $('#helpbody').contains(top); })()`), `the help fits, on top, at ${w}`);
+      await p.key('Escape', 27);
+      assert.equal(await p.js(`$('#help').open`), false);
     }
     assert.deepEqual(p.errors, []);
   });
@@ -339,22 +438,46 @@ describe('the page', real, () => {
     const s = await scene(t), a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { HOME: s.dir, PATH: '/usr/bin:/bin', MENTISCHAT_BIN: '' } });
     if (!(await waitFor('the note', async () => { const x = await a.state(); return x.error && x; })).install) return t.skip('mentischat is installed in a system folder');
     const p = await open(s, a.url);
-    await waitFor('the note', () => p.js(`$('#app').classList.contains('down')`));
-    assert.match(await p.js(`$('#summary').innerText`), /isn't installed on this machine[\s\S]*cargo install mentischat[\s\S]*Copy/);
-    assert.deepEqual(await p.js(`[$('#lost').textContent, list.textContent]`), ['Can\'t see the rooms right now.', 'Can\'t see messages right now.']);
-    // Still connecting: it is opening, not empty and not broken.
+    await waitFor('the note', () => p.js(`!$('#trouble').hidden`));
+    assert.match(await p.js(`$('#trouble').innerText`), /isn't installed on this machine[\s\S]*cargo install mentischat[\s\S]*Copy/);
+    assert.deepEqual(await p.js(`[$('#empty').textContent, $('#n-none').hidden, $('#n-new').hidden]`), ['The rooms show up here once it connects.', true, true]);
+    // Still connecting: it is not empty and not broken.
     await p.js(`window.wrong = { ...state }; applyState({ connected: false, error: null, server: state.server }); update()`);
-    assert.match(await p.js(`$('#summary').textContent`), /^Connecting to mentischat at 127\.0\.0\.1:1…$/);
-    assert.deepEqual(await p.js(`[$('#lost').textContent, list.textContent]`), ['Opening the rooms…', 'Opening the messages…']);
+    assert.deepEqual(await p.js(`[$('#empty').textContent, $('#trouble').hidden, $('#n-none').hidden]`), ['Connecting to mentischat at 127.0.0.1:1…', true, true]);
     await p.js(`applyState(window.wrong); update()`);
-    for (const [w, h] of [[1400, 900], [420, 800]]) {
+    for (const [w, h] of SIZES) {
       await p.size(w, h);
-      assert.ok(await p.js(`$('#place').getBoundingClientRect().height > 200 && document.documentElement.scrollWidth <= innerWidth`));
+      assert.ok(await p.js(`floor.getBoundingClientRect().height > 200 && document.documentElement.scrollWidth <= innerWidth`), `${w}x${h}`);
     }
     // What was already loaded stays, marked as possibly old.
-    await p.size(1400, 900);
-    await p.js(`applyState({ connected: false, error: 'Gone.', viewer: 'Viewer', agents: [], rooms: [{ room: 'lab', public: true, members: [] }] }); update()`);
-    assert.deepEqual(await p.js(`[$$('.room').length, /may be out of date/.test($('#summary').textContent)]`), [1, true]);
+    const old = extra => p.js(`applyState({ viewer: 'Viewer', agents: [], rooms: [{ room: 'lab', public: true, members: [] }], ...${JSON.stringify(extra)} }); update()`);
+    await old({ connected: false, error: 'Gone.' });
+    assert.deepEqual(await p.js(`[$$('.room').length, $('#trouble').innerText]`), [1, 'Gone. What you see here may be out of date.']);
+    await old({ connected: true });
+    assert.equal(await p.js(`$('#trouble').hidden`), true);
+    await old({ connected: false, error: 'Gone again.' });
+    assert.match(await p.js(`$('#trouble').innerText`), /^Gone again\. This is how it looked at \d/);
+    await old({ connected: false });
+    assert.equal(await p.js(`$('#trouble').innerText`), 'Connecting again. What you see here may be out of date.');
+    assert.deepEqual(p.errors, []);
+  });
+
+  test('is light, dark or like the computer, remembers which, and can have another name', async t => {
+    const p = await handFed(t, { REGULARS_TITLE: 'Night & <Day>' }), look = `[document.documentElement.dataset.look, getComputedStyle($('#hall')).backgroundColor]`;
+    assert.deepEqual(await p.js(`[document.title, $('h1').innerText, $('.logo').getBoundingClientRect().width]`), ['Night & <Day>', 'Night & <Day>', 0], 'another name is written out in place of the logo');
+    assert.equal((await p.js(look))[0], 'light');
+    await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await waitFor('the page to follow the computer', async () => (await p.js(look)).join() === 'dark,rgb(20, 33, 36)');
+    await p.press('#look [data-look=light]');
+    assert.deepEqual(await p.js(look), ['light', 'rgb(255, 255, 255)']);
+    await p.reload();
+    assert.equal((await p.js(look))[0], 'light', 'and stays');
+    assert.equal(await p.js(`$('#look [aria-pressed=true]').dataset.look`), 'light');
+    // On a phone one button goes through all three.
+    await p.size(390, 800);
+    const seen = [];
+    for (let i = 0; i < 3; i++) { await p.press('#look [aria-pressed=true]'); seen.push(await p.js(`$('#look [aria-pressed=true]').dataset.look`)); }
+    assert.deepEqual(seen, ['dark', 'system', 'light']);
     assert.deepEqual(p.errors, []);
   });
 });
