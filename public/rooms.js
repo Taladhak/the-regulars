@@ -223,7 +223,7 @@ function cardOf(r) {
 // The facts on a room's sign, at the right.
 function facts(r, B, fresh, more) {
   if (r.problem) return `<span class="key">${r.public ? 'Closed' : B.mini ? 'Private' : 'Private room'}</span>`;
-  return (r.partial ? '<span class="key">Not all readable</span>' : r.public || B.mini ? '' : '<span class="key">Private</span>') + (more ? `<span class="key">${more} more here</span>` : '') + (fresh ? `<span class="fresh">${fresh} new</span>` : '');
+  return (B.mini ? '' : r.partial ? '<span class="key">Not all readable</span>' : r.public ? '' : '<span class="key">Private</span>') + (more ? `<span class="key">${more} more here</span>` : '') + (fresh ? `<span class="fresh">${fresh} new</span>` : '');
 }
 
 // Draws one room. With `measuring`, only finds the largest size its people can

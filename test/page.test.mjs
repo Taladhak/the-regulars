@@ -697,6 +697,22 @@ describe('the page', real, () => {
     assert.deepEqual(p.errors, []);
   });
 
+  test('says when a room is not all readable, and keeps the names of the small rooms whole', async t => {
+    const p = await handFed(t), rooms = ['bread', 'suppliers', 'garden', 'letters', 'studio', 'music'];
+    await p.js(`news({ ${rooms.map(r => `${r}: ['Ada']`)} }, [[1, 'Ada', 'suppliers', 'old', 5]]); markRead(state.feed); update()`);
+    await p.js(`(() => { state.rooms.find(r => r.room === 'suppliers').partial = 'This app can\\'t read some newer messages here yet.'; update(addMessages([{ seq: 2, id: '2', from: 'Ada', room: 'suppliers', text: 'new', at: new Date().toISOString(), verified: true }])); })()`);
+    assert.equal(await p.js(`$('.room[data-room=suppliers] .facts').textContent`), 'Not all readable1 new');
+    await p.js(`openRoom('bread')`);
+    for (const [w, h] of [[1440, 900], [1280, 720], [1024, 768]]) {
+      await p.size(w, h);
+      const r = await p.js(`(() => { const room = $('.room[data-room=suppliers]'), name = room.querySelector('.sign button'), facts = room.querySelector('.facts'); return { text: facts.textContent, name: name.clientWidth, whole: name.scrollWidth, inside: facts.getBoundingClientRect().right <= room.getBoundingClientRect().right }; })()`);
+      assert.ok(r.text === '1 new' && r.name > 60 && r.whole - r.name <= 2 && r.inside, `${w}x${h}: ${JSON.stringify(r)}`);
+    }
+    await p.js(`openRoom('suppliers')`);
+    assert.match(await p.js(`$('#proof').innerText`), /can't read some newer messages/);
+    assert.deepEqual(p.errors, []);
+  });
+
   test('ends a walk when the computer is set to less motion', async t => {
     const p = await handFed(t);
     await p.js(`news({ den: ['Ada'], lab: ['Bo'] }, [[1, 'Ada', 'den', 'hi', 5], [2, 'Bo', 'lab', 'hi', 5]])`);
