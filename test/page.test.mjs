@@ -16,7 +16,7 @@ const real = { skip: NEEDS_BIN || (CHROME ? false : 'no Chrome found (set CHROME
 // A browser tab. js runs code in the page and returns its value.
 async function open(s, url) {
   const profile = path.join(s.dir, 'chrome');
-  s.run(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', 'about:blank']);
+  s.run(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', '--disable-background-networking', '--disable-component-update', '--disable-breakpad', 'about:blank']);
   const port = await waitFor('Chrome', async () => (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
   const tab = await waitFor('a tab', async () => (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page'));
   const ws = new WebSocket(tab.webSocketDebuggerUrl), waiting = new Map(), errors = [];

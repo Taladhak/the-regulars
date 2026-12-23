@@ -67,6 +67,10 @@ export async function scene(t) {
     const force = setTimeout(() => child.kill('SIGKILL'), 6000);
     await gone;
     clearTimeout(force);
+    // Chrome can leave its updater behind, which would hold these open and
+    // keep the tests from ending.
+    child.stdout.destroy();
+    child.stderr.destroy();
   };
   t.after(async () => {
     await Promise.all([...running].map(c => stop(c)));
