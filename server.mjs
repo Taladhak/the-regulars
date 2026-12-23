@@ -78,6 +78,7 @@ const view = {
   me: null,            // this app's name on the server
   agents: [],          // [{ name, lastSeen }]
   rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, locked, again, partial, problem }
+  clear: new Set(),    // lower(name) of rooms known not to be encrypted: see learn
   feed: [],            // messages, oldest first
   ids: new Set(),      // of the messages in the feed: see idOf
   life: kept.life || randomUUID(), // changes when mentischat lost its data, so that its ids mean other messages
@@ -137,8 +138,24 @@ function entry(m, live) {
 }
 
 // What an encrypted room looks like to a client that has no key for it yet.
-// Those rooms are always private: in a public one it is only someone's words.
-const undecoded = m => !view.rooms.get(lower(m.room))?.public && /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+// Those rooms are always private: in a public one it is only someone's words,
+// and so it is in a private one that is known not to be encrypted.
+const coded = m => /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+const undecoded = m => coded(m) && !view.rooms.get(lower(m.room))?.public && !view.clear.has(lower(m.room));
+// The client says whether it could confirm the sender (verified) of messages
+// that are not encrypted, and only of those. One that can be read is proof
+// that its room is not encrypted. Returns the rooms where something was held
+// back until now.
+function learn(list) {
+  const held = [];
+  for (const m of list) {
+    const k = lower(m.room), r = view.rooms.get(k);
+    if (!m.room || typeof m.verified !== 'boolean' || typeof m.body !== 'string' || m.encrypted || coded(m) || view.clear.has(k)) continue;
+    view.clear.add(k);
+    if (r && !r.full) held.push(m.room);
+  }
+  return held;
+}
 
 // Only what is said in rooms. Mail to this app itself, such as the welcome
 // mentischat sends every new agent, is not part of anyone's conversation.
@@ -181,6 +198,7 @@ function forget() {
   view.ids.clear();
   view.marks.clear();
   view.late.clear();
+  view.clear.clear();
   for (const r of view.rooms.values()) r.full = false;
   publishState();
 }
@@ -287,25 +305,28 @@ async function loadHistory(client, name, again = false) {
     before = page.next;
   }
   if (startedOver(name, got)) { forget(); again = false; }
+  learn(got);
   addMessages(got, again);
   return !got.some(undecoded);
 }
 
-// Reads a room again that was read before. What it can't decode yet, a later
-// round tries again.
+// Reads a room again. What it can't decode yet, a later round tries again.
 async function readAgain(client, room) {
-  if (!await loadHistory(client, room.room, true)) Object.assign(room, { full: false, again: true });
+  const again = !!(room.full || room.again);
+  if (!await loadHistory(client, room.room, again)) Object.assign(room, { full: false, again });
+  else if (!room.full) Object.assign(room, { full: true, again: false, locked: 0, partial: null, problem: null, at: 0 }); // at: ask who is in there soon
 }
 
 // Messages as they arrive. One with a lower id than its room's newest is late,
 // or the first of a mentischat that started over: the room itself knows.
 async function receive(client, list) {
-  const low = new Set(list.filter(m => m.room && !view.ids.has(idOf(m)) && Number(m.id) <= (view.marks.get(lower(m.room))?.id || 0)).map(m => m.room));
+  const held = learn(list), low = new Set(list.filter(m => m.room && !view.ids.has(idOf(m)) && Number(m.id) <= (view.marks.get(lower(m.room))?.id || 0)).map(m => m.room));
   let failed;
-  for (const name of low) try { await readAgain(client, view.rooms.get(lower(name)) || { room: name }); } catch (e) { failed = e; }
+  for (const name of new Set([...held, ...low])) try { await readAgain(client, view.rooms.get(lower(name)) || { room: name }); } catch (e) { failed = e; }
   addMessages(list, true);   // the inbox gives each message once, so also when that failed
   for (const m of list) if (m.room && undecoded(m)) { const r = view.rooms.get(lower(m.room)); if (r) Object.assign(r, { full: false, again: r.again || r.full }); }
   if (failed && failed.code !== 'rate_limited') throw failed;
+  return held.length > 0;
 }
 
 async function refresh(client) {
@@ -353,9 +374,9 @@ async function refresh(client) {
       Object.assign(here, here.full ? { locked: 0, again: false, partial: null } : { locked: tries + 1 });
       // The key can be on its way. After a few rounds, say so and ask less often.
       if (here.locked > LOCKED_TRIES) {
-        const then = `If it stays like this, invite ${view.me} to the room again.`;
-        if (view.feed.some(e => lower(e.room) === k)) here.partial = `This app can't read some newer messages here yet. ${then}`;
-        else view.rooms.set(k, { ...room, again, locked: here.locked, problem: `#${r.room} is encrypted, and this app can't read it yet. ${then}` });
+        // What can be read in a room that is not clear came out of its encryption.
+        if (view.feed.some(e => lower(e.room) === k)) here.partial = `This app can't read some messages in this encrypted room yet. If it stays like this, invite ${view.me} to the room again.`;
+        else view.rooms.set(k, { ...room, again, locked: here.locked, problem: `What is in #${r.room} looks encrypted, so this app isn't showing it. It keeps checking. If the room is encrypted, inviting ${view.me} again can help.` });
       }
     } catch (e) {
       if (fatal(e)) throw e;
@@ -363,7 +384,7 @@ async function refresh(client) {
       view.rooms.set(k, { ...room, problem: `This app can't read what was said in #${r.room}: ${e.message}` });
     }
   }
-  for (const k of [...view.rooms.keys()]) if (!present.has(k)) view.rooms.delete(k);
+  for (const k of [...view.rooms.keys()]) if (!present.has(k)) { view.rooms.delete(k); view.clear.delete(k); }
 }
 
 const sharedName = () => `Another program is connected to mentischat as ${view.me}, so new messages may be missing here. Close it, and this page catches up within about a minute.`;
@@ -382,7 +403,7 @@ async function watch(client) {
       // moment one arrives.
       const wait = more ? 0 : Math.max(0, refreshAt - Date.now());
       const page = await client.ask('check_inbox', { agent: view.me, wait_ms: wait, limit: 100 }, wait);
-      await receive(client, page.messages || []);
+      if (await receive(client, page.messages || [])) refreshAt = 0;
       more = page.remaining > 0;
       const shared = (page.warnings || []).some(w => /^name_shared/.test(w));
       // Messages that went to the other program, or were dropped, are still

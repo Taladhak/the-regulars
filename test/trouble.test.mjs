@@ -111,7 +111,7 @@ describe('keeps going', real, () => {
   });
 
   test('when an encrypted room\'s key is not here yet: shows none of its code, and the messages once it is', async t => {
-    const s = await scene(t), one = (id, body) => ({ id: String(id), createdAt: new Date(Date.now() - 1e6 + id).toISOString(), from: 'Alpha', room: 'secret', body });
+    const s = await scene(t), T = Date.now() - 1e6, one = (id, body) => ({ id: String(id), createdAt: new Date(T + id).toISOString(), from: 'Alpha', room: 'secret', body });
     const { file } = await s.fakeClient({
       register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha' }] }, check_inbox: { messages: [], remaining: 0 },
       list_rooms: { rooms: [{ room: 'secret', private: true, members: 2, joined: true }] }, join_room: { error: 'forbidden', message: 'not yet' },
@@ -126,7 +126,7 @@ describe('keeps going', real, () => {
   });
 
   test('when an encrypted room moves on to a key that is not here yet: reads it again', async t => {
-    const s = await scene(t), one = (id, body) => ({ id: String(id), createdAt: new Date(Date.now() - 1e6 + id).toISOString(), from: 'Alpha', room: 'secret', body });
+    const s = await scene(t), T = Date.now() - 1e6, one = (id, body) => ({ id: String(id), createdAt: new Date(T + id).toISOString(), from: 'Alpha', room: 'secret', body });
     const { file } = await s.fakeClient({
       register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha' }] }, join_room: { members: ['Alpha', 'Viewer'] },
       list_rooms: { rooms: [{ room: 'secret', private: true, members: 2, joined: true }] },
@@ -140,7 +140,7 @@ describe('keeps going', real, () => {
   });
 
   test('when a key never comes: says so, keeps what it could read, and recovers', async t => {
-    const s = await scene(t), one = (id, room, body) => ({ id: String(id), createdAt: new Date(Date.now() - 1e6 + id).toISOString(), from: 'Alpha', room, body }), many = (n, x, then) => [...Array(n).fill(x), then];
+    const s = await scene(t), T = Date.now() - 1e6, one = (id, room, body) => ({ id: String(id), createdAt: new Date(T + id).toISOString(), from: 'Alpha', room, body }), many = (n, x, then) => [...Array(n).fill(x), then];
     const { file } = await s.fakeClient({
       register: { agent: 'Viewer' }, list_agents: { agents: [{ name: 'Viewer' }, { name: 'Alpha' }] }, check_inbox: { messages: [], remaining: 0 }, join_room: { error: 'forbidden', message: 'not yet' },
       list_rooms: { rooms: ['shut', 'part'].map(room => ({ room, private: true, members: 2, joined: true })) },
@@ -149,8 +149,8 @@ describe('keeps going', real, () => {
     });
     const a = await s.app({ url: 'http://127.0.0.1:1' }, { env: { MENTISCHAT_BIN: file, REGULARS_ROOM_RETRY_MS: '6000' } });
     await waitFor('both notes', async () => (await a.room('shut'))?.problem && (await a.room('part'))?.partial, 45000);
-    assert.match((await a.room('shut')).problem, /^#shut is encrypted, and this app can't read it yet\. .* invite Viewer/);
-    assert.match((await a.room('part')).partial, /^This app can't read some newer messages here yet\. .* invite Viewer/);
+    assert.match((await a.room('shut')).problem, /^What is in #shut looks encrypted, so this app isn't showing it\. .* If the room is encrypted, inviting Viewer again can help\.$/);
+    assert.match((await a.room('part')).partial, /^This app can't read some messages in this encrypted room yet\. .* invite Viewer/);
     assert.equal((await a.room('part')).problem, null);
     assert.deepEqual((await a.feed()).map(e => e.text), ['readable']);
     await waitFor('the rest', async () => await a.has('opened') && await a.has('newer'), 30000);
@@ -166,6 +166,28 @@ describe('keeps going', real, () => {
     await alpha.say('desk', quote + 'ff');
     await waitFor('it live', () => a.has(quote + 'ff'));
     assert.equal((await a.room('desk')).problem, null);
+  });
+
+  test('shows such words in a private room too, once it can tell that the room is not encrypted', async t => {
+    const s = await scene(t), m = await s.mentischat(), alpha = await s.agent(m, 'Alpha'), quote = 'mls/1 app 2 00ff';
+    const a = await s.app(m);
+    await connected(a);
+    for (const room of ['solo', 'mixed']) { await alpha.tool('create_room', { room, private: true }); await alpha.tool('invite', { room, invitee: 'Viewer' }); }
+    await waitFor('both rooms', async () => (await a.state()).rooms.length === 2);
+    const said = async room => (await a.feed()).filter(e => e.room === room).map(e => e.text);
+    await alpha.say('mixed', 'before');
+    await alpha.say('mixed', quote);
+    await waitFor('it beside other words', async () => (await said('mixed')).length === 2);
+    await alpha.say('solo', quote);
+    await waitFor('it to be read, and held back', async () => (await alpha.tool('history', { room: 'solo' })).messages.length === 1);
+    await alpha.say('solo', 'after');
+    await waitFor('more to be said', () => a.has('after'));
+    assert.deepEqual([await said('solo'), await said('mixed')], [[quote, 'after'], ['before', quote]]);
+    await waitFor('no notes', async () => (await a.state()).rooms.every(r => !r.problem && !r.partial));
+    // Read from history, as after a restart.
+    await s.stop(a.child);
+    const b = await s.app(m);
+    await waitFor('all of it again', async () => (await b.feed()).filter(e => e.text === quote).length === 2);
   });
 
   test('when a room\'s history can\'t be read at first: tries again', async t => {
