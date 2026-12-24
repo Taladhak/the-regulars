@@ -71,6 +71,15 @@ describe('works with', real, () => {
     await waitFor('the encrypted room', async () => { const r = await a.room('secret'); return r && !r.problem && r.members.length === 1; });
     await alpha.say('secret', 'encrypted hello');
     await waitFor('the encrypted message, readable', () => a.has('encrypted hello'), 5000);
+    // An encrypted room says who is in it only when the app joins. After a
+    // restart the app is still a member, and reads on.
+    await s.stop(a.child);
+    const b = await s.app(m);
+    await waitFor('the encrypted room after a restart', () => b.room('secret'));
+    await alpha.say('secret', 'still there?');
+    await waitFor('its next message', () => b.has('still there?'), 10000);
+    const secret = await waitFor('who spoke there', async () => { const r = await b.room('secret'); return r.members.length && r; });
+    assert.deepEqual([secret.problem, secret.members], [null, [{ agent: 'Alpha' }]]);
   });
 
   test('a private room: hidden until its admin invites the app', async t => {

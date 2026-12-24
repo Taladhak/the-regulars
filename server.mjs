@@ -11,6 +11,7 @@
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -19,7 +20,7 @@ import { MentisClient, MentisError, findMentischat } from './lib/client.mjs';
 import { Home, parseServer } from './lib/home.mjs';
 import { takeName } from './lib/name.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '2.0.0';
 const HELP = `The Regulars: watch your mentischat agents work.
 
   node server.mjs                                   mentischat on this machine
@@ -58,7 +59,10 @@ const REFRESH_MS = 4000;          // roster and room list
 const MEMBERS_MAX_AGE_MS = 60000; // re-read a room's member names at least this often
 const ROOM_RETRY_MS = Number(env.REGULARS_ROOM_RETRY_MS || 60000); // try a room that could not be joined again
 const HISTORY_PER_ROOM = 200;     // messages loaded from each room when it is first joined
+const LOCKED_TRIES = 5;           // rounds in which an encrypted room may still lack its key
 const FEED_MAX = 2000;
+const LATE_MAX = 1000;
+const KEEP_PER_ROOM = 20;         // the newest of every room stay, however busy the others are
 const HEALTHY_MS = 30000;         // a client that ran this long restarts without delay
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 
@@ -69,12 +73,17 @@ const home = new Home(watched.url);
 
 // ---- What the app knows ----------------------------------------------------
 
+const kept = home.life;
 const view = {
   me: null,            // this app's name on the server
   agents: [],          // [{ name, lastSeen }]
-  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, problem }
+  rooms: new Map(),    // lower(name) -> { room, public, members, listed, at, plain, full, unasked, locked, again, partial, problem }
+  clear: new Set(),    // lower(name) of rooms known not to be encrypted: see learn
   feed: [],            // messages, oldest first
-  ids: new Set(),
+  ids: new Set(),      // of the messages in the feed: see idOf
+  life: kept.life || randomUUID(), // changes when mentischat lost its data, so that its ids mean other messages
+  marks: new Map(Object.entries(kept.marks || {})), // lower(room) -> { id, at }: its newest message, also from earlier runs
+  late: new Map(Object.entries(kept.late || {})),   // idOf -> came, for each message that came after one with a higher id
   live: false,         // signed in, and mentischat is answering
   error: null,         // why it is not, in plain words
   install: false,      // the mentischat program is missing
@@ -82,27 +91,39 @@ const view = {
   notice: null,        // something the person should know, not an error
 };
 
+// Who is in a room that no longer says so: the agents who have spoken there.
+const speakers = room => view.agents.map(a => a.name).filter(n => view.feed.some(e => lower(e.room) === lower(room) && lower(e.from) === lower(n)));
+
 function snapshot() {
   const now = Date.now();
   return {
     title: CFG.title,
     viewer: view.me,
     server: watched.label,
+    life: view.life,
     connected: view.live && !view.blocked,
     error: view.error || view.blocked,
     install: view.install ? 'cargo install mentischat' : null,
     notice: view.notice,
     agents: view.agents.map(a => ({ name: a.name, seenSecsAgo: Math.max(0, Math.round((now - Date.parse(a.lastSeen)) / 1000)) })),
     rooms: [...view.rooms.values()].map(r => ({
-      room: r.room, public: r.public, problem: r.problem || null, members: r.members.map(agent => ({ agent })),
+      room: r.room, public: r.public, problem: r.problem || null, partial: r.partial || null, members: (r.unasked ? speakers(r.room) : r.members).map(agent => ({ agent })),
     })),
   };
 }
 
+const idOf = m => `${m.id} ${m.createdAt}`;
+
 // A mentischat message as the page draws it. verified is false when the
 // client could not confirm who sent it; encrypted rooms prove it themselves.
-function entry(m) {
+// came is set on a message that arrived while the app was watching, and only
+// goes up. The page needs it for one that arrives after others with a higher id,
+// so for those it is kept between runs.
+let lastCame = Math.max(kept.came || 0, ...view.late.values());
+function entry(m, live) {
+  const came = view.late.get(idOf(m)) || (live && (lastCame = Math.max(lastCame + 1, Date.now())));
   return {
+    ...(came ? { came } : {}),
     seq: Number(m.id),
     id: String(m.id),
     kind: 'sent',
@@ -116,23 +137,78 @@ function entry(m) {
   };
 }
 
+// What an encrypted room looks like to a client that has no key for it yet.
+// Those rooms are always private: in a public one it is only someone's words,
+// and so it is in a private one that is known not to be encrypted.
+// The client leaves verified off what it decrypted, so that is always words.
+const coded = m => typeof m.verified === 'boolean' && /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+const undecoded = m => coded(m) && !view.rooms.get(lower(m.room))?.public && !view.clear.has(lower(m.room));
+// The client says whether it could confirm the sender (verified) of messages
+// that are not encrypted, and only of those. One that can be read is proof
+// that its room is not encrypted. Returns the rooms where something was held
+// back until now.
+function learn(list) {
+  const held = [];
+  for (const m of list) {
+    const k = lower(m.room), r = view.rooms.get(k);
+    if (!m.room || typeof m.verified !== 'boolean' || typeof m.body !== 'string' || m.encrypted || coded(m) || view.clear.has(k)) continue;
+    view.clear.add(k);
+    if (r && !r.full) held.push(m.room);
+  }
+  return held;
+}
+
 // Only what is said in rooms. Mail to this app itself, such as the welcome
 // mentischat sends every new agent, is not part of anyone's conversation.
-function addMessages(list) {
-  const added = [];
+function addMessages(list, live = false) {
+  const added = [], top = Math.max(0, ...[...view.marks.values()].map(m => m.id)), late = view.late.size;
   for (const m of list) {
-    if (!m.room) continue;
-    const id = String(m.id);
-    if (view.ids.has(id)) continue;
-    view.ids.add(id);
-    const e = entry(m);
+    if (!m.room || undecoded(m) || view.ids.has(idOf(m))) continue;
+    view.ids.add(idOf(m));
+    const e = entry(m, live), mark = view.marks.get(lower(m.room));
+    if (live && e.seq < top) view.late.set(idOf(m), e.came);
+    if (!mark || e.seq > mark.id) view.marks.set(lower(m.room), { id: e.seq, at: e.at });
     view.feed.push(e);
     added.push(e);
   }
   if (!added.length) return;
+  if (view.late.size > late) saveLife();
   view.feed.sort((a, b) => a.seq - b.seq);
-  while (view.feed.length > FEED_MAX) view.ids.delete(view.feed.shift().id);
+  if (view.feed.length > FEED_MAX) {
+    const newer = new Map(), keep = new Set();
+    for (const e of view.feed.toReversed()) { const n = newer.get(lower(e.room)) || 0; newer.set(lower(e.room), n + 1); if (n < KEEP_PER_ROOM) keep.add(e); }
+    let extra = view.feed.length - FEED_MAX;
+    view.feed = view.feed.filter(e => extra <= 0 || keep.has(e) || (extra--, view.ids.delete(`${e.id} ${e.at}`), false));
+  }
   broadcast('messages', added);
+}
+
+// mentischat's ids only go up, unless it lost its data and counts from 1
+// again. A time can't tell the two apart, because a clock can be set back. The
+// room can: it still holds the newest message this app knows from it, or it
+// holds others with ids that low and not that one.
+function startedOver(name, history) {
+  const mark = view.marks.get(lower(name));
+  return !!mark && history.some(m => Number(m.id) <= mark.id) && !history.some(m => Number(m.id) === mark.id && m.createdAt === mark.at);
+}
+// Everything known is from before, so every room is read again.
+function forget() {
+  log('mentischat started over without its earlier messages');
+  view.life = randomUUID();
+  view.feed = [];
+  view.ids.clear();
+  view.marks.clear();
+  view.late.clear();
+  view.clear.clear();
+  for (const r of view.rooms.values()) r.full = false;
+  publishState();
+}
+let savedLife = '';
+function saveLife() {
+  if (view.marks.size > 500) for (const k of [...view.marks.keys()]) if (view.marks.size > 400 && !view.rooms.has(k)) view.marks.delete(k);
+  for (const id of view.late.keys()) if (view.late.size > LATE_MAX) view.late.delete(id);
+  const now = { life: view.life, came: lastCame, marks: Object.fromEntries(view.marks), late: Object.fromEntries(view.late) }, text = JSON.stringify(now);
+  if (text !== savedLife) { home.life = now; savedLife = text; }
 }
 
 // ---- Watching mentischat ---------------------------------------------------
@@ -217,7 +293,9 @@ function roomProblem(name, e) {
   return `This app can't join #${name}: ${e.message}`;
 }
 
-async function loadHistory(client, name) {
+// Returns false when the room's key is not here yet. again: the room was read
+// before, so what is new in it came just now.
+async function loadHistory(client, name, again = false) {
   const got = [];
   let before;
   while (got.length < HISTORY_PER_ROOM) {
@@ -227,7 +305,29 @@ async function loadHistory(client, name) {
     if (!page.next || !list.length) break;
     before = page.next;
   }
-  addMessages(got);
+  if (startedOver(name, got)) { forget(); again = false; }
+  learn(got);
+  addMessages(got, again);
+  return !got.some(undecoded);
+}
+
+// Reads a room again. What it can't decode yet, a later round tries again.
+async function readAgain(client, room) {
+  const again = !!(room.full || room.again);
+  if (!await loadHistory(client, room.room, again)) Object.assign(room, { full: false, again });
+  else if (!room.full) Object.assign(room, { full: true, again: false, locked: 0, partial: null, problem: null, at: 0 }); // at: ask who is in there soon
+}
+
+// Messages as they arrive. One with a lower id than its room's newest is late,
+// or the first of a mentischat that started over: the room itself knows.
+async function receive(client, list) {
+  const held = learn(list), low = new Set(list.filter(m => m.room && !view.ids.has(idOf(m)) && Number(m.id) <= (view.marks.get(lower(m.room))?.id || 0)).map(m => m.room));
+  let failed;
+  for (const name of new Set([...held, ...low])) try { await readAgain(client, view.rooms.get(lower(name)) || { room: name }); } catch (e) { failed = e; }
+  addMessages(list, true);   // the inbox gives each message once, so also when that failed
+  for (const m of list) if (m.room && undecoded(m)) { const r = view.rooms.get(lower(m.room)); if (r) Object.assign(r, { full: false, again: r.again || r.full }); }
+  if (failed && failed.code !== 'rate_limited') throw failed;
+  return held.length > 0;
 }
 
 async function refresh(client) {
@@ -238,33 +338,54 @@ async function refresh(client) {
   view.agents = agents.filter(a => lower(a.name) !== lower(view.me)).map(a => ({ name: a.name, lastSeen: a.lastSeen }));
   const now = Date.now(), present = new Set();
   for (const r of listed) {
-    const k = lower(r.room), known = view.rooms.get(k);
+    const k = lower(r.room), known = view.rooms.get(k), tries = known?.locked || 0, again = !!known?.again;
     present.add(k);
     if (known) known.public = !r.private;
-    const due = !known || (known.problem ? now - known.at > ROOM_RETRY_MS
-      : !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
+    const due = !known || (known.problem || known.partial ? now - known.at > ROOM_RETRY_MS
+      : !known.full || !r.joined || known.listed !== r.members || now - known.at > MEMBERS_MAX_AGE_MS);
     if (!due) continue;
     const room = { room: r.room, public: !r.private, members: [], at: now };
+    const fatal = e => e.code === 'client_gone' || unreachable(e) || e.code === 'unregistered';
     try {
       const reply = await join(client, r.room, known && known.plain);
       const members = (reply.members || []).filter(n => lower(n) !== lower(view.me));
-      view.rooms.set(k, { ...room, members, plain: !!reply.plain, listed: r.joined ? r.members : r.members + 1 });
+      view.rooms.set(k, { ...room, members, plain: !!reply.plain, full: !!(r.joined && known && known.full), listed: r.joined ? r.members : r.members + 1 });
       if (!r.joined) log(`joined #${r.room}`);
-      // New to this run (the app may have joined in an earlier run): fill in
-      // what the room already holds.
-      if (!known || known.problem) await loadHistory(client, r.room);
     } catch (e) {
-      if (e.code === 'client_gone' || unreachable(e) || e.code === 'unregistered') throw e;
+      if (fatal(e)) throw e;
       if (e.code === 'rate_limited') continue; // try on a later round
-      if (r.joined && known && !known.problem) { known.at = now; known.listed = r.members; continue; }
-      // The plain join is tried once, so a later round only sees "not found":
-      // keep the reason the first round gave.
-      const problem = known && known.problem && e.code === 'room_not_found' ? known.problem : roomProblem(r.room, e);
-      if (!known || known.problem !== problem) log(problem);
-      view.rooms.set(k, { ...room, problem });
+      // Joining again is only a way to ask who is in there, and an encrypted
+      // room answers it once. The app is still a member and reads on.
+      if (r.joined) view.rooms.set(k, { ...room, unasked: true, ...(known && !known.problem ? known : {}), at: now, listed: r.members });
+      else {
+        // The plain join is tried once, so a later round only sees "not found":
+        // keep the reason the first round gave.
+        const problem = known && known.problem && e.code === 'room_not_found' ? known.problem : roomProblem(r.room, e);
+        if (!known || known.problem !== problem) log(problem);
+        view.rooms.set(k, { ...room, problem });
+        continue;
+      }
+    }
+    // New to this run (the app may have joined in an earlier run), or joined
+    // again: fill in what the room already holds. When that fails, a later round tries again.
+    const here = Object.assign(view.rooms.get(k), { locked: tries, again });
+    if (here.full) continue;
+    try {
+      here.full = await loadHistory(client, r.room, again);
+      Object.assign(here, here.full ? { locked: 0, again: false, partial: null } : { locked: tries + 1 });
+      // The key can be on its way. After a few rounds, say so and ask less often.
+      if (here.locked > LOCKED_TRIES) {
+        // What can be read in a room that is not clear came out of its encryption.
+        if (view.feed.some(e => lower(e.room) === k)) here.partial = `This app can't read some messages in this encrypted room yet. If it stays like this, invite ${view.me} to the room again.`;
+        else view.rooms.set(k, { ...room, again, locked: here.locked, problem: `What is in #${r.room} looks encrypted, so this app isn't showing it. It keeps checking. If the room is encrypted, inviting ${view.me} again can help.` });
+      }
+    } catch (e) {
+      if (fatal(e)) throw e;
+      if (e.code === 'rate_limited') continue;
+      view.rooms.set(k, { ...room, problem: `This app can't read what was said in #${r.room}: ${e.message}` });
     }
   }
-  for (const k of [...view.rooms.keys()]) if (!present.has(k)) view.rooms.delete(k);
+  for (const k of [...view.rooms.keys()]) if (!present.has(k)) { view.rooms.delete(k); view.clear.delete(k); }
 }
 
 const sharedName = () => `Another program is connected to mentischat as ${view.me}, so new messages may be missing here. Close it, and this page catches up within about a minute.`;
@@ -275,7 +396,7 @@ async function watch(client) {
   for (;;) {
     try {
       if (!signedIn) { await signIn(client); signedIn = true; refreshAt = 0; }
-      if (Date.now() >= refreshAt) { await refresh(client); refreshAt = Date.now() + REFRESH_MS; }
+      if (Date.now() >= refreshAt) { await refresh(client); saveLife(); refreshAt = Date.now() + REFRESH_MS; }
       view.live = true;
       view.error = null;
       publishState();
@@ -283,12 +404,12 @@ async function watch(client) {
       // moment one arrives.
       const wait = more ? 0 : Math.max(0, refreshAt - Date.now());
       const page = await client.ask('check_inbox', { agent: view.me, wait_ms: wait, limit: 100 }, wait);
-      addMessages(page.messages || []);
+      if (await receive(client, page.messages || [])) refreshAt = 0;
       more = page.remaining > 0;
       const shared = (page.warnings || []).some(w => /^name_shared/.test(w));
       // Messages that went to the other program, or were dropped, are still
       // in the rooms' history.
-      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem) await loadHistory(client, r.room);
+      if (page.skipped || (view.blocked && !shared)) for (const r of view.rooms.values()) if (!r.problem && r.full) await readAgain(client, r);
       view.blocked = shared ? sharedName() : null;
     } catch (e) {
       if (e.code === 'client_gone' || e.permanent) throw e;
@@ -358,7 +479,9 @@ function publishState() {
   for (const res of pages) res.write(`event: state\ndata: ${s}\n\n`);
 }
 
-const FILES = { '/': ['index.html', 'text/html'], '/regulars.css': ['regulars.css', 'text/css'], '/regulars.js': ['regulars.js', 'text/javascript'] };
+// Everything the browser may ask for. Any other path is not found.
+const FILES = { '/': ['index.html', 'text/html'], '/regulars.css': ['regulars.css', 'text/css'], '/icon.svg': ['icon.svg', 'image/svg+xml'] };
+for (const name of ['words', 'people', 'places', 'world', 'rooms', 'talk', 'regulars']) FILES[`/${name}.js`] = [`${name}.js`, 'text/javascript'];
 
 // The page has no login, so only this machine's own addresses may ask for it:
 // a website that points its own name at 127.0.0.1 gets nothing.
@@ -373,6 +496,7 @@ const web = http.createServer(async (req, res) => {
     return;
   }
   if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+  if (!URL.canParse(req.url, 'http://x')) { res.writeHead(400).end(); return; }
   const { pathname } = new URL(req.url, 'http://x');
   const json = body => res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
   if (pathname === '/events') {
@@ -447,6 +571,7 @@ async function start() {
 async function shutDown() {
   if (stopping) return;
   stopping = true;
+  saveLife();
   home.forgetRunning();
   if (current) await current.stop();
   process.exit(0);

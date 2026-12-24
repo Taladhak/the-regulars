@@ -126,7 +126,7 @@ describe('without help', real, () => {
     });
     let ws = await open();
     if (!ws) {
-      // Since 0.4.0 the server refuses the newcomer, so nothing is missed.
+      // Newer servers refuse a newcomer for a few seconds, so nothing is missed.
       await m.plain('POST', '/messages', { from: 'Alpha', room: 'lab', body: 'sent while refused' });
       await waitFor('the message', () => a.has('sent while refused'), 5000);
       assert.equal((await a.state()).error, null);
@@ -135,7 +135,13 @@ describe('without help', real, () => {
       ws = await waitFor('the other program to get in', open, 30000);
       a = await s.app(m);
     }
-    const st = await waitFor('the note', async () => { const x = await a.state(); return x.error && x; });
+    // On a slow computer the app can come after those seconds and take the name
+    // over. Then the other program connects again, as a real one would.
+    const st = await waitFor('the note', async () => {
+      if (ws.readyState > 1) ws = await open() || ws;
+      const x = await a.state();
+      return x.error && x;
+    });
     assert.match(st.error, /Another program is connected to mentischat as Viewer/);
     assert.equal(st.connected, false);
     await m.plain('POST', '/messages', { from: 'Alpha', room: 'lab', body: 'sent while shared' });

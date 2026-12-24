@@ -42,6 +42,9 @@ describe('watch only', () => {
     for (const p of ['/send_message', '/api/send_message', '/api/call?tool=deregister', '/lib/client.mjs', '/keys', '/..%2fserver.mjs', '/name.json']) {
       assert.equal((await fetch(a.url + p)).status, 404, p);
     }
+    // Nor to stop it: an address that is none is refused.
+    const odd = await new Promise((ok, no) => http.get({ port: a.port, host: '127.0.0.1', path: '//' }, r => { r.resume(); ok(r.statusCode); }).on('error', no));
+    assert.deepEqual([odd, (await fetch(`${a.url}/api/health`)).status], [400, 200]);
     // A website that points its own name at this machine gets nothing.
     const [status, text] = await new Promise((ok, no) => http.get({ port: a.port, host: '127.0.0.1', path: '/api/state', headers: { host: 'evil.example' } }, r => {
       let body = '';

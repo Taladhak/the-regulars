@@ -35,7 +35,7 @@ export async function waitFor(what, fn, ms = 20000) {
 export const alive = pid => { try { process.kill(pid, 0); return true; } catch (_) { return false; } };
 export const childrenOf = pid => spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean).map(Number);
 
-export const real = { skip: NEEDS_BIN, concurrency: 6, timeout: 90000 };
+export const real = { skip: NEEDS_BIN, concurrency: 6, timeout: 150000 };
 export const LONG = 'Reply when you can. Beta, a long one:\n- first line\n- second line\n' + 'x'.repeat(300) + '\nlast line';
 export const connected = a => waitFor('the app to connect', async () => (await a.state()).connected, 30000);
 
@@ -67,6 +67,10 @@ export async function scene(t) {
     const force = setTimeout(() => child.kill('SIGKILL'), 6000);
     await gone;
     clearTimeout(force);
+    // Chrome can leave its updater behind, which would hold these open and
+    // keep the tests from ending.
+    child.stdout.destroy();
+    child.stderr.destroy();
   };
   t.after(async () => {
     await Promise.all([...running].map(c => stop(c)));
@@ -147,7 +151,8 @@ export async function scene(t) {
 
   // A program that stands in for mentischat's client: answers each tool with
   // the reply given (or the one for a room: 'join_room lab'), and writes
-  // every tool it is asked for to a file.
+  // every tool it is asked for to a file. An array is one reply for each time
+  // it is asked, the last one from then on.
   async function fakeClient(replies) {
     const file = path.join(dir, 'bin', 'mentischat'), asked = path.join(dir, 'asked.log');
     await mkdir(path.dirname(file), { recursive: true });
@@ -158,7 +163,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
   const m = JSON.parse(line);
   if (m.method === 'tools/call') fs.appendFileSync(${JSON.stringify(asked)}, m.params.name + ' ' + JSON.stringify(m.params.arguments) + '\\n');
   if (m.id === undefined) return;
-  const body = m.method === 'tools/call' ? replies[m.params.name + ' ' + m.params.arguments.room] ?? replies[m.params.name] ?? {} : {};
+  const found = m.method === 'tools/call' ? replies[m.params.name + ' ' + m.params.arguments.room] ?? replies[m.params.name] ?? {} : {};
+  const body = Array.isArray(found) ? found.length > 1 ? found.shift() : found[0] : found;
   const answer = () => console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: m.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify(body) }], isError: !!body.error } : {} }));
   setTimeout(answer, m.method === 'tools/call' && m.params.name === 'check_inbox' ? m.params.arguments.wait_ms : 0);
 });
