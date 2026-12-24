@@ -140,7 +140,8 @@ function entry(m, live) {
 // What an encrypted room looks like to a client that has no key for it yet.
 // Those rooms are always private: in a public one it is only someone's words,
 // and so it is in a private one that is known not to be encrypted.
-const coded = m => /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
+// The client leaves verified off what it decrypted, so that is always words.
+const coded = m => typeof m.verified === 'boolean' && /^mls\/1 (commit|app) \d+ \S+$/.test(m.body);
 const undecoded = m => coded(m) && !view.rooms.get(lower(m.room))?.public && !view.clear.has(lower(m.room));
 // The client says whether it could confirm the sender (verified) of messages
 // that are not encrypted, and only of those. One that can be read is proof
