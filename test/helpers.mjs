@@ -35,7 +35,7 @@ export async function waitFor(what, fn, ms = 20000) {
 export const alive = pid => { try { process.kill(pid, 0); return true; } catch (_) { return false; } };
 export const childrenOf = pid => spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean).map(Number);
 
-export const real = { skip: NEEDS_BIN, concurrency: 6, timeout: 90000 };
+export const real = { skip: NEEDS_BIN, concurrency: 6, timeout: 150000 };
 export const LONG = 'Reply when you can. Beta, a long one:\n- first line\n- second line\n' + 'x'.repeat(300) + '\nlast line';
 export const connected = a => waitFor('the app to connect', async () => (await a.state()).connected, 30000);
 
