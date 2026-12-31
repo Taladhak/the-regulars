@@ -2,24 +2,61 @@
 // this app, each in temporary folders on free ports.
 
 import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { findMentischat } from '../lib/client.mjs';
 
-// REGULARS_ROOT runs the same tests against another copy of the app.
-export const ROOT = process.env.REGULARS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// The program the tests run: the one ./build.sh makes, or the one REGULARS_BIN
+// names. It has to be the program itself, or a script that ends in `exec`,
+// because the tests stop it and look at the processes it starts.
+export const PROGRAM = path.resolve(process.env.REGULARS_BIN || path.join(path.dirname(fileURLToPath(import.meta.url)), '../target/release/the-regulars'));
+if (!runs(PROGRAM)) throw new Error(`There is no program at ${PROGRAM}. Make it with ./build.sh, or set REGULARS_BIN.`);
 export const BIN = findMentischat();
 export const NEEDS_BIN = BIN ? false : 'no mentischat program found (set MENTISCHAT_BIN)';
+// The tests' own copy of how the app finds mentischat: MENTISCHAT_BIN if set,
+// else the PATH, else the places installers put it.
+function findMentischat(env = process.env) {
+  const home = env.HOME || os.homedir();
+  const onPath = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  const usual = [path.join(home, '.cargo/bin'), '/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local/bin')];
+  const wanted = env.MENTISCHAT_BIN || 'mentischat';
+  const places = wanted.includes(path.sep) ? [path.resolve(wanted)]
+    : (env.MENTISCHAT_BIN ? onPath : [...onPath, ...usual]).map(dir => path.join(dir, wanted));
+  return places.find(runs) || null;
+}
+function runs(file) {
+  try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch (_) { return false; }
+}
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-export function freePort() {
-  return new Promise(resolve => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-  });
+// A port for a program that is about to start. The system's own free ports
+// (from 49152) won't do: between asking for one and using it, another test or
+// any connection of this computer can get the same. These are below them, and
+// written down, so that no other test takes one meanwhile. They are 25 apart,
+// as the app goes on to the next 20 when its own is taken.
+const PORTS = path.join(os.tmpdir(), 'regulars-ports'), mine = new Set();
+process.on('exit', () => { for (const f of mine) try { unlinkSync(f); } catch (_) {} });
+export async function freePort() {
+  await mkdir(PORTS, { recursive: true });
+  for (let i = 0; i < 5000; i++) {
+    const port = 20000 + 25 * Math.floor(Math.random() * 1100), file = path.join(PORTS, String(port));
+    try { writeFileSync(file, String(process.pid), { flag: 'wx' }); } catch (_) {
+      // Left behind by tests that were killed.
+      try { const pid = Number(readFileSync(file, 'utf8')); if (pid && !alive(pid)) unlinkSync(file); } catch (_) {}
+      continue;
+    }
+    mine.add(file);
+    const free = await new Promise(resolve => {
+      const s = net.createServer();
+      s.once('error', () => resolve(false));
+      s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
+    });
+    if (free) return port;
+  }
+  throw new Error('no free port');
 }
 
 export async function waitFor(what, fn, ms = 20000) {
@@ -31,6 +68,10 @@ export async function waitFor(what, fn, ms = 20000) {
   }
   throw new Error(`timed out waiting for ${what}${last ? `: ${last.message}` : ''}`);
 }
+
+// Without mentischat's own seat: since 0.6 its Operator, the person running
+// it, is in every signed room.
+export const agentsIn = room => room.members.map(x => x.agent).filter(n => n !== 'Operator').sort();
 
 export const alive = pid => { try { process.kill(pid, 0); return true; } catch (_) { return false; } };
 export const childrenOf = pid => spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean).map(Number);
@@ -77,19 +118,20 @@ export async function scene(t) {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
 
-  // A mentischat server. unsigned: takes plain requests; tls: also listens
-  // the way a server for other machines does, and the app must use that.
-  async function mentischat({ unsigned = false, tls = false, port, data = 'daemon' } = {}) {
+  // A mentischat server. env: extra settings. unsigned: takes plain requests; tls: also listens
+  // the way a server for other machines does, and the app must use that. A
+  // number is the port for it.
+  async function mentischat({ unsigned = false, tls = false, port, data = 'daemon', env: more = {} } = {}) {
     port ??= await freePort();
-    const env = { MENTISCHAT_DIR: path.join(dir, data), MENTISCHAT_LISTEN_PORT: String(port), MENTISCHAT_PLAIN: '1', MENTISCHAT_UNSIGNED: unsigned ? '1' : '0' };
+    const env = { MENTISCHAT_DIR: path.join(dir, data), MENTISCHAT_LISTEN_PORT: String(port), MENTISCHAT_PLAIN: '1', MENTISCHAT_UNSIGNED: unsigned ? '1' : '0', ...more };
     const server = { port, url: `http://127.0.0.1:${port}` };
     if (tls) {
-      const cert = path.join(dir, 'cert.pem'), key = path.join(dir, 'key.pem'), remote = await freePort();
-      const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', key, '-out', cert,
-        '-subj', '/CN=mentischat', '-addext', 'subjectAltName=IP:127.0.0.1', '-addext', 'extendedKeyUsage=serverAuth'], { encoding: 'utf8' });
+      const cert = path.join(dir, 'cert.pem'), key = path.join(dir, 'key.pem'), remote = typeof tls === 'number' ? tls : await freePort();
+      const made = existsSync(cert) ? { status: 0 } : spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', key, '-out', cert,
+        '-subj', '/CN=mentischat', '-addext', 'subjectAltName=IP:127.0.0.1', '-addext', 'extendedKeyUsage=serverAuth', '-addext', 'basicConstraints=critical,CA:FALSE'], { encoding: 'utf8' });
       if (made.status !== 0) throw new Error(`openssl: ${made.stderr}`);
-      Object.assign(env, { MENTISCHAT_REMOTE_ADDR: `127.0.0.1:${remote}`, MENTISCHAT_TLS_CERT: cert, MENTISCHAT_TLS_KEY: key });
-      Object.assign(server, { url: `https://127.0.0.1:${remote}`, ca: cert });
+      Object.assign(env, { MENTISCHAT_REMOTE_ADDR: `127.0.0.1:${remote}`, MENTISCHAT_TLS_CERT: cert, MENTISCHAT_TLS_KEY: key, MENTISCHAT_PUBLIC_HOST: `127.0.0.1:${remote}` });
+      Object.assign(server, { remote, url: `https://127.0.0.1:${remote}`, ca: cert });
     }
     if (!unsigned) delete env.MENTISCHAT_UNSIGNED;
     server.child = run(BIN, [], env);
@@ -128,10 +170,23 @@ export async function scene(t) {
     return { tool, child, say: (room, body) => tool('send_message', { from: name, room, body }) };
   }
 
+  // Since 0.7 a mentischat has an identity, and its client signs nothing for
+  // another one at the same address. The app says so, and leaves its name
+  // nowhere, until the file it names is deleted. Older ones have none.
+  async function letIn(server, a) {
+    if (!(await (await fetch(`http://127.0.0.1:${server.port}/health`)).json()).home) return;
+    const { error } = await waitFor('the app to say that it is another mentischat', async () => { const st = await a.state(); return /isn't the one this app knew/.test(st.error || '') && st; }, 45000);
+    await sleep(5000);
+    const { agents } = await server.plain('GET', '/agents');
+    const own = agents.filter(x => x.harnessName === 'the-regulars').map(x => x.name);
+    if (own.length) throw new Error(`the app left names on the other mentischat: ${own}`);
+    await rm(error.match(/by itself: (\/.*known_homes)$/)[1]);
+  }
+
   // This app. home: its memory between runs. env: extra settings.
-  async function app(server, { home = 'home', port, env = {}, wait = true } = {}) {
+  async function app(server, { home = 'home', port, env = {}, args = [], wait = true } = {}) {
     port ??= await freePort();
-    const child = run(process.execPath, [path.join(ROOT, 'server.mjs'), ...(process.env.REGULARS_ROOT ? [] : ['--no-open'])], {
+    const child = run(PROGRAM, ['--no-open', ...args], {
       MENTISCHAT_BIN: BIN || '', MENTISCHAT_URL: server.url, ...(server.ca ? { MENTISCHAT_CA_FILE: server.ca } : {}),
       REGULARS_HOME: path.join(dir, home), REGULARS_PORT: String(port), ...env,
     });
@@ -141,10 +196,13 @@ export async function scene(t) {
     a.room = async name => (await a.state()).rooms.find(r => r.room === name);
     a.has = async text => (await a.feed()).find(e => e.text === text);
     if (wait) {
+      // One that found another copy says so and ends. That one isn't this test's.
+      child.once('exit', code => { a.ended = code; });
       // Where it says it is: the port asked for may have been taken meanwhile.
       a.url = await waitFor('the app to say where it is', () => (child.out.match(/ at (http:\/\/127\.0\.0\.1:\d+)/) || [])[1]);
       a.port = Number(new URL(a.url).port);
       await waitFor('the app to serve its page', async () => (await fetch(`${a.url}/api/state`)).ok);
+      if (a.ended !== undefined || child.out.includes('already watching')) throw new Error(`the app ended by itself: ${child.out}`);
     }
     return a;
   }
@@ -173,20 +231,21 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
     return { file, asked };
   }
 
-  return { dir, run, stop, mentischat, agent, app, fakeClient };
+  return { dir, run, stop, mentischat, agent, letIn, app, fakeClient };
 }
 
 // The messages a page gets when it opens: the first `messages` event.
 async function firstMessages(url) {
   const ac = new AbortController();
   const r = await fetch(`${url}/events`, { signal: ac.signal });
-  const reader = r.body.getReader();
+  // One decoder for the whole stream: a character can be cut between two pieces.
+  const reader = r.body.getReader(), words = new TextDecoder();
   let buf = '';
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) throw new Error('event stream ended');
-      buf += Buffer.from(value).toString();
+      buf += words.decode(value, { stream: true });
       // Only whole events: the text after the last blank line may be cut.
       for (const block of buf.split('\n\n').slice(0, -1)) {
         if (block.startsWith('event: messages\n')) return JSON.parse(block.slice(block.indexOf('data: ') + 6));

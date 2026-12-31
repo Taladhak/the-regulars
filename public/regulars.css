@@ -140,6 +140,7 @@ main { flex: 1; display: flex; min-height: 0; position: relative; }
 .name { position: absolute; display: flex; align-items: flex-end; justify-content: center; font-size: 15px; font-weight: 600; line-height: 1.1; letter-spacing: 0; text-align: center; }
 .front .name { align-items: flex-start; }
 .name b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: inherit; }
+.name .three b { -webkit-line-clamp: 3; }
 .name span { display: flex; align-items: baseline; justify-content: center; gap: 6px; max-width: 100%; padding: 1px 6px 3px; border-radius: 5px; background: var(--tag); color: var(--tag-ink); overflow-wrap: anywhere; }
 .name .tight { padding: 1px 3px 3px; font-size: 13px; letter-spacing: -.01em; }
 .name .two { flex-direction: column; align-items: center; gap: 1px; }

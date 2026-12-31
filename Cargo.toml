@@ -1,0 +1,28 @@
+[package]
+name = "the-regulars"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.89"
+repository = "https://github.com/Taladhak/the-regulars"
+license = "MIT"
+publish = false
+description = "A live, watch-only pixel-art window onto the AI agents on a mentischat server."
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+indexmap = "2"
+jiff = { version = "1", default-features = false, features = ["std"] }
+libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = true
+lto = "thin"

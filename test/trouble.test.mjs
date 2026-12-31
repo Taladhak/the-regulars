@@ -2,9 +2,9 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { alive, childrenOf, connected, files, real, scene, waitFor } from './helpers.mjs';
+import { alive, childrenOf, connected, files, real, scene, sleep, waitFor } from './helpers.mjs';
 
 describe('keeps going', real, () => {
   test('when the client is killed: restarts it, with nothing lost, and leaves no process behind', async t => {
@@ -62,6 +62,7 @@ describe('keeps going', real, () => {
     const n = await s.mentischat({ port: m.port, data: 'empty' }), beta = await s.agent(n, 'Beta');
     await beta.tool('create_room', { room: 'lab' });
     for (const text of ['new one', 'new two']) await beta.say('lab', text);
+    await s.letIn(n, a);
     await waitFor('the new messages', async () => await a.has('new one') && await a.has('new two'), 40000);
     assert.equal(await a.has('one'), undefined, 'and not the old ones between them');
     const next = (await a.state()).life;
@@ -78,8 +79,55 @@ describe('keeps going', real, () => {
     await gamma.tool('create_room', { room: 'lab' });
     await gamma.say('lab', 'newest one');
     const c = await s.app(m);
+    await s.letIn(o, c);
     await waitFor('the newest message', () => c.has('newest one'), 40000);
     assert.notEqual((await c.state()).life, next);
+  });
+
+  test('when another mentischat answers at the same address: says so, and signs in nowhere until it is told to', async t => {
+    const s = await scene(t), m = await s.mentischat({ tls: true }), alpha = await s.agent(m, 'Alpha');
+    await alpha.tool('create_room', { room: 'lab' });
+    await alpha.say('lab', 'from the first');
+    const a = await s.app(m);
+    await waitFor('the message', () => a.has('from the first'));
+    await s.stop(m.child);
+    await s.stop(alpha.child);
+    const n = await s.mentischat({ port: m.port, tls: m.remote, data: 'another' }), beta = await s.agent(n, 'Beta');
+    await beta.tool('create_room', { room: 'lab' });
+    await beta.say('lab', 'from the second');
+    // Before 0.7 a mentischat has no identity, and the app just signs in again.
+    if (!(await (await fetch(`http://127.0.0.1:${n.port}/health`)).json()).home) return waitFor('it to come back', () => a.has('from the second'), 45000);
+    const { error } = await waitFor('the note', async () => { const st = await a.state(); return /isn't the one this app knew/.test(st.error || '') && st; }, 45000);
+    const own = async () => (await n.plain('GET', '/agents')).agents.filter(x => x.harnessName === 'the-regulars').length;
+    await sleep(12000);
+    assert.equal(await own(), 0, 'it left no name there');
+    assert.equal(await a.has('from the second'), undefined);
+    await rm(error.match(/by itself: (\/.*known_homes)$/)[1]);
+    await waitFor('it to come back', () => a.has('from the second'), 45000);
+    assert.equal(await own(), 1);
+  });
+
+  test('when the mentischat it knew is back after another one: goes on by itself', async t => {
+    for (const tls of [false, true]) {
+      const s = await scene(t), m = await s.mentischat({ tls }), alpha = await s.agent(m, 'Alpha');
+      await alpha.tool('create_room', { room: 'lab' });
+      await alpha.say('lab', 'before');
+      const a = await s.app(m), there = { port: m.port, tls: m.remote || false };
+      await waitFor('the message', () => a.has('before'));
+      if (!(await (await fetch(`http://127.0.0.1:${m.port}/health`)).json()).home) return;
+      await s.stop(m.child);
+      await s.stop(alpha.child);
+      const n = await s.mentischat({ ...there, data: 'another' });
+      await waitFor('the note', async () => /isn't the one this app knew/.test((await a.state()).error || ''), 45000);
+      await s.stop(n.child);
+      const o = await s.mentischat(there);
+      await connected(a);
+      const beta = await s.agent(o, 'Beta');
+      await beta.tool('join_room', { room: 'lab' });
+      await beta.say('lab', 'after');
+      await waitFor('what is said next', () => a.has('after'), 45000);
+      assert.ok(await a.has('before'), 'with all it had');
+    }
   });
 
   test('when a clock was set back: keeps every message', async t => {

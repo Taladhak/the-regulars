@@ -18,7 +18,7 @@ const state = {
   error: null,         // why it has not, in plain words
   install: null,       // the command that installs mentischat, when it is missing
   notice: null,        // something to know that is not an error
-  agents: [],          // [{ name, seenSecsAgo }]
+  agents: [],          // [{ name, seenSecsAgo, model }]
   rooms: [],           // [{ room, public, problem, partial, members: [name] }], in name order
   feed: [],            // room messages, oldest first: { seq, id, at, t, from, room, text, encrypted, verified, came }
   loaded: false,       // the messages so far have come
@@ -66,7 +66,8 @@ function statusOf(agent) {
   return agent.seenSecsAgo * 1000 >= QUIET_MS ? 'away' : 'here';
 }
 // Who stands in a room, and which of its members do not.
-const peopleIn = room => state.agents.filter(a => same(placeOf(a.name), room)).map(a => ({ name: a.name, status: statusOf(a) }));
+// model: which companion stands beside it.
+const peopleIn = room => state.agents.filter(a => same(placeOf(a.name), room)).map(a => ({ name: a.name, status: statusOf(a), model: a.model }));
 const membersElsewhere = room => (roomNamed(room)?.members || []).filter(m => !same(placeOf(m), room));
 
 // ---- What the messages say -------------------------------------------------
@@ -201,9 +202,18 @@ function applyState(s) {
   const before = state.rooms;
   state.agents = (s.agents || []).filter(a => !same(a.name, state.viewer));
   state.rooms = (s.rooms || []).map(r => ({ ...r, members: r.members.map(m => m.agent) })).sort((a, b) => lower(a.room) < lower(b.room) ? -1 : 1);
+  for (const r of state.rooms) if (r.after) dropOld(lower(r.room), r.after);
   known = null;
   for (const r of before) if (!roomNamed(r.room)) gone.add(lower(r.room));
   for (const r of state.rooms) gone.delete(lower(r.room));
+}
+// A room was made again under the name of one that is gone. What was said in
+// the old one went with it. `last`: the id of its last message.
+function dropOld(room, last) {
+  const kept = state.feed.filter(e => lower(e.room) !== room || e.seq > last);
+  if (kept.length === state.feed.length) return;
+  state.feed = kept;
+  if (!kept.some(e => lower(e.room) === room && e.verified && !e.encrypted)) signedRooms.delete(room);
 }
 // What was said is from another mentischat, or from before this one lost its data.
 function dropAll() {

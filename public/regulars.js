@@ -40,8 +40,7 @@ function drawBar() {
   setHtml($('#trouble'), trouble);
   $('#notice').hidden = !state.notice;
   setHtml($('#notice'), state.notice ? `<p>${esc(state.notice)}</p>${copyable(invite())}` : '');
-  document.body.classList.toggle('lost', at !== 'up');
-
+  document.body.classList.toggle('lost', at === 'wait' || at === 'down');
   $('#help').hidden = !state.viewer;
   const me = `<b>${esc(state.viewer)}</b>`;
   setHtml($('#helpbody'), `<p>${at === 'up' ? 'Watching' : 'Set to watch'} ${esc(state.server)} as ${me}.</p><p>Public rooms appear by themselves. A private room appears once one of its admins lets ${me} in, by asking their agent to or by typing this in the room:</p>`
@@ -183,7 +182,7 @@ function update(news = []) {
 }
 
 // The roster comes every few seconds, mostly to say who was heard from when.
-const looksLike = () => JSON.stringify([{ ...state, agents: state.agents.map(a => [a.name, statusOf(a) === 'away']), feed: 0 }]);
+const looksLike = () => JSON.stringify([{ ...state, agents: state.agents.map(a => [a.name, a.model, statusOf(a) === 'away']), feed: 0 }]);
 function connect() {
   const events = new EventSource('/events');
   events.addEventListener('state', ev => {

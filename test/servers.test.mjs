@@ -2,7 +2,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { LONG, connected, real, scene, sleep, waitFor } from './helpers.mjs';
+import { LONG, agentsIn, connected, real, scene, sleep, waitFor } from './helpers.mjs';
 
 describe('works with', real, () => {
   test('a signed server: members, earlier and live messages, all verified', async t => {
@@ -12,8 +12,8 @@ describe('works with', real, () => {
     await beta.tool('join_room', { room: 'lab' });
     await alpha.say('lab', LONG);
     const a = await s.app(m);
-    const lab = await waitFor('the room with its members', async () => { const r = await a.room('lab'); return r && r.members.length === 2 && r; });
-    assert.deepEqual(lab.members.map(x => x.agent).sort(), ['Alpha', 'Beta']);
+    const lab = await waitFor('the room with its members', async () => { const r = await a.room('lab'); return r && agentsIn(r).length === 2 && r; });
+    assert.deepEqual(agentsIn(lab), ['Alpha', 'Beta']);
     const st = await a.state();
     assert.equal(st.viewer, 'Viewer');
     assert.ok(!st.agents.some(x => x.name === 'Viewer'), 'the app does not draw itself');
@@ -51,7 +51,7 @@ describe('works with', real, () => {
     const signer = await s.agent(m, 'Signer');
     await signer.tool('create_room', { room: 'signed' });
     const a = await s.app(m);
-    await waitFor('both rooms', async () => { const { rooms } = await a.state(); return rooms.length === 2 && rooms.every(r => r.members.length === 1 && !r.problem); });
+    await waitFor('both rooms', async () => { const { rooms } = await a.state(); return rooms.length === 2 && rooms.every(r => agentsIn(r).length === 1 && !r.problem); });
     await m.plain('POST', '/messages', { from: 'Alpha', room: 'plain', body: 'from plain' });
     await signer.say('signed', 'from signed');
     assert.equal((await waitFor('the plain message', () => a.has('from plain'), 3000)).verified, false);

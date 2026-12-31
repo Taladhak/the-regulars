@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { rm, stat, symlink } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { parseServer } from '../lib/home.mjs';
 import { BIN, connected, files, real, scene, sleep, waitFor } from './helpers.mjs';
 
 // Since 0.5.0 the server registers its own agent, Operator.
@@ -57,6 +56,35 @@ describe('without help', real, () => {
     const url = await waitFor('the other page', () => (c.child.out.match(/The Regulars at (\S+),/) || [])[1]);
     assert.notEqual(url, a.url);
     assert.equal((await (await fetch(`${url}/api/health`)).json()).server, m2.url);
+  });
+
+  test('started twice: a page that hides folder paths is never one that shows them', async t => {
+    const s = await scene(t), m = await s.mentischat(), missing = path.join(s.dir, 'zq-parent', 'nothing');
+    const again = async (home, port, env) => {
+      const b = await s.app(m, { home, port, env, wait: false });
+      await waitFor('the second start to end', () => b.child.exitCode !== null);
+      return [b.child.exitCode, b.child.out];
+    };
+    // 127.1 reaches only this computer, and isn't one of the names the app knows for it.
+    const shows = async a => (await (await fetch(`${a.url}/api/state`)).text()).includes('zq-parent');
+    const own = { MENTISCHAT_BIN: missing }, shared = { ...own, REGULARS_HOST: '127.1' };
+    const a = await s.app(m, { home: 'own', env: own });
+    await waitFor('the trouble', async () => (await a.state()).error);
+    assert.equal(await shows(a), true);
+    const [code, out] = await again('own', undefined, shared);
+    assert.equal(code, 1, out);
+    assert.ok(out.includes('already running at ') && out.includes('but its page may show where files are on this computer') && out.includes('Stop that one first'), out);
+    // The same as the first: found by its file, and on another home by its port.
+    for (const [home, port] of [['own', undefined], ['other', a.port]]) {
+      const [same, said] = await again(home, port, own);
+      assert.equal(same, 0, said);
+      assert.ok(said.includes('already watching'), said);
+    }
+    // One from before it could say.
+    const old = http.createServer((q, r) => r.end(JSON.stringify({ app: 'the-regulars', version: '2.0.0', server: m.url })));
+    await new Promise(r => old.listen(0, '127.0.0.1', r));
+    t.after(() => { old.closeAllConnections(); old.close(); });
+    assert.equal((await again('old', old.address().port, own))[0], 0);
   });
 
   test('uses the next port when another program has the usual one', async t => {
@@ -150,13 +178,4 @@ describe('without help', real, () => {
     await waitFor('the app to recover', async () => (await a.state()).connected, 75000);
     await waitFor('the message sent meanwhile', () => a.has('sent while shared'), 5000);
   });
-});
-
-test('understands server addresses', () => {
-  assert.deepEqual(parseServer('localhost:9480').args, ['--addr', '127.0.0.1:9480']);
-  assert.deepEqual(parseServer('http://127.0.0.1').args, ['--addr', '127.0.0.1:9480']);
-  assert.deepEqual(parseServer('chat.example.com:9481').args, ['--server', 'https://chat.example.com:9481']);
-  assert.deepEqual(parseServer('https://chat.example.com/').args, ['--server', 'https://chat.example.com']);
-  assert.throws(() => parseServer('http://chat.example.com'), /Use https:\/\/chat\.example\.com/);
-  assert.throws(() => parseServer('not a server'), /is not a server address/);
 });

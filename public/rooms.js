@@ -150,36 +150,63 @@ function nameWidth(name, huge) {
   }
   return widths.get(key);
 }
-// A name that does not fit breaks once, at the hyphen nearest its middle.
+// A name that does not fit breaks once, at the hyphen nearest its middle. When
+// a half is too wide even in small letters, it breaks at more of its hyphens.
 const fitsOn = (name, slot, huge) => nameWidth(name, huge) + 14 <= slot;
 function linesOf(name, slot, huge) {
   if (fitsOn(name, slot, huge)) return [name];
   let at = -1;
   [...name].forEach((c, i) => { if (/[-_.]/.test(c) && Math.abs(i - name.length / 2) < Math.abs(at - name.length / 2)) at = i; });
-  return at > 0 && at < name.length - 1 ? [name.slice(0, at + 1), name.slice(at + 1)] : [name];
+  if (at <= 0 || at >= name.length - 1) return [name];
+  const halves = [name.slice(0, at + 1), name.slice(at + 1)], small = l => nameWidth(l, huge) * .87 + 8 <= slot;
+  if (halves.every(small)) return halves;
+  const three = [];
+  for (const part of name.match(/[^-_.]*[-_.]?/g).filter(Boolean)) if (three.length && small(three.at(-1) + part)) three.push(three.pop() + part); else three.push(part);
+  return three.length === 3 && three.every(small) ? three : halves;
 }
 const nameHtml = (name, slot, huge) => linesOf(name, slot, huge).map(esc).join('<br>');
 // A half that is still too wide is set smaller, before it breaks in a word.
 const tightOn = (name, slot, huge) => linesOf(name, slot, huge).some(l => !fitsOn(l, slot, huge));
 // "away" goes beside the name, or under it when there is no room.
 const awayUnder = (name, slot, huge) => nameWidth(name, huge) + (huge ? 66 : 52) > slot;
+// How wide each name in a row may be, and how far it moves sideways, as
+// { slot, by }. One that is too wide for its own part of the row may use what
+// the names beside it leave free, and moves a little to the freer side. xs:
+// where everyone is.
+const ASIDE = 14;           // any further and it would seem to be someone else's
+function namesIn(people, xs, B, slot, huge) {
+  const own = slot - BETWEEN, widest = p => Math.max(...linesOf(p.name, own, huge).map(l => nameWidth(l, huge)));
+  const takes = p => Math.min(own, widest(p) + 14 + (p.status === 'away' && !awayUnder(p.name, own, huge) ? huge ? 60 : 46 : 0));
+  // A name beside a wall slides away from it.
+  const reach = i => { const half = takes(people[i]) / 2; return half + Math.max(0, half + 4 - Math.min(xs[i] - B.x, B.x + B.w - xs[i])); };
+  return people.map((p, i) => {
+    if (!tightOn(p.name, own, huge)) return { slot: own, by: 0 };
+    const [left, right] = [i - 1, i + 1].map(k => Math.max(own / 2, people[k] ? slot - BETWEEN - reach(k) : own / 2 + ASIDE));
+    const half = widest(p) * .87 / 2 + 5, both = Math.min(left, right);
+    if (half <= both || left === right) return { slot: 2 * both, by: 0 };
+    const by = Math.min(ASIDE, half - both, (Math.max(left, right) - both) / 2);
+    return { slot: 2 * (both + by), by: right > left ? by : -by };
+  });
+}
 function labelHeight(p, slot, huge) {
-  return ((fitsOn(p.name, slot, huge) ? 20 : 36) + (p.status === 'away' && awayUnder(p.name, slot, huge) ? 16 : 0)) * (huge ? 1.34 : 1);
+  const lines = fitsOn(p.name, slot, huge) ? 1 : Math.max(2, linesOf(p.name, slot, huge).length);
+  return (4 + 16 * lines + (p.status === 'away' && awayUnder(p.name, slot, huge) ? 16 : 0)) * (huge ? 1.34 : 1);
 }
 
 function figure(name) {
   const k = lower(name);
   if (folk.has(k)) return folk.get(k);
-  const box = make('div', 'one', '<i></i><canvas></canvas><div class="z"><b>z</b></div><div class="name"></div>');
+  const box = make('div', 'one', '<i></i><canvas></canvas><canvas class="pet"></canvas><div class="z"><b>z</b></div><div class="name"></div>');
   box.setAttribute('aria-hidden', 'true');   // the room says who is there, in words
   plan.append(box);
-  const f = { name, box, shadow: box.querySelector('i'), canvas: box.querySelector('canvas'), z: box.querySelector('.z'), label: box.querySelector('.name'), x: 0, y: 0, size: 4, pose: {}, walk: null, round: 0 };
+  const f = { name, box, shadow: box.querySelector('i'), canvas: box.querySelector('canvas'), pet: box.querySelector('.pet'), z: box.querySelector('.z'), label: box.querySelector('.name'), x: 0, y: 0, size: 4, pose: {}, walk: null, round: 0 };
   folk.set(k, f);
   return f;
 }
-// Puts someone in a room. x is their middle and y their feet, on the plan.
-function seat(p, B, x, y, size, { front = false, slot = 10, spoke = false, asked = false, huge = false }) {
-  const f = figure(p.name), away = p.status === 'away', s = size;
+// Puts someone in a room. x is their middle and y their feet, on the plan. Their
+// companion stands at their left.
+function seat(p, B, x, y, size, { front = false, slot = 10, by = 0, spoke = false, asked = false, huge = false }) {
+  const f = figure(p.name), away = p.status === 'away', s = size, name = p.name;
   Object.assign(f, { size, x, y, front, away, asked, round });
   f.pose = { ...f.pose, hand: asked ? 1 : 0, blink: away ? 1 : f.pose.blink };
   f.box.className = `one${huge ? ' huge' : ''}${front ? ' front' : ''}${away ? ' away' : ''}${spoke ? ' speaks' : ''}${away && !B.mini ? ' sleeps' : ''}`;
@@ -187,13 +214,28 @@ function seat(p, B, x, y, size, { front = false, slot = 10, spoke = false, asked
   f.box.hidden = false;
   f.z.style.left = 11 * s + 'px';
   f.shadow.style.cssText = `left:${s}px;top:${15 * s}px;width:${10 * s}px;height:${2 * s}px`;
-  paint(f.canvas, f.name, colorOf(f.name), s, f.pose);
-  setHtml(f.label, B.mini ? '' : `<span class="${tightOn(f.name, slot, huge) ? 'tight' : ''}${away && awayUnder(f.name, slot, huge) ? ' two' : ''}"><b>${nameHtml(f.name, slot, huge)}</b>${away ? '<small>away</small>' : ''}</span>`);
-  f.label.style.cssText = `width:${slot}px;left:${6 * s - slot / 2}px;${front ? `top:${16 * s + 5}px` : 'bottom:4px'}`;
+  paint(f.canvas, name, colorOf(name), s, f.pose);
+  // The companion stands at the left, because a raised hand is at the right.
+  f.pet.hidden = B.mini;
+  if (!B.mini) {
+    const kind = companionOf(p.model), scale = petScale(s), g = petGrid(kind);
+    paintPet(f.pet, kind, scale, away);
+    f.pet.style.left = Math.max(Math.round(1.2 * s - g.w * scale), Math.ceil(B.x + 3 - x + 6 * s)) + 'px';
+    f.pet.high = g.h * scale;
+    f.pet.behind = front ? 0 : 4 * s - scale;
+    standPet(f);
+  }
+  setHtml(f.label, B.mini ? '' : `<span class="${tightOn(name, slot, huge) ? 'tight' : ''}${away && awayUnder(name, slot, huge) ? ' two' : ''}${linesOf(name, slot, huge).length > 2 ? ' three' : ''}"><b>${nameHtml(name, slot, huge)}</b>${away ? '<small>away</small>' : ''}</span>`);
+  f.label.style.cssText = `width:${slot}px;left:${6 * s - slot / 2 + by}px;${front ? `top:${16 * s + 5}px` : 'bottom:4px'}`;
   if (B.mini) return f;
   const half = f.label.firstChild.offsetWidth / 2;   // a wide name near a wall slides in
-  f.label.style.marginLeft = Math.min(0, B.x + B.w - 4 - x - half) + Math.max(0, B.x + 4 - x + half) + 'px';
+  f.label.style.marginLeft = Math.min(0, B.x + B.w - 4 - x - by - half) + Math.max(0, B.x + 4 - x - by + half) + 'px';
   return f;
+}
+// A companion is on the floor beside its person. Behind a table it stands
+// higher, or the table would hide it.
+function standPet(f) {
+  f.pet.style.top = Math.round(16 * f.size - (f.walk ? 0 : f.pet.behind) - f.pet.high) + 'px';
 }
 function presence(people) {
   const here = people.filter(p => p.status !== 'away').map(p => p.name), away = people.filter(p => p.status === 'away').map(p => p.name);
@@ -246,7 +288,7 @@ function furnish(r, measuring = false) {
   card.name.setAttribute('aria-label', `Read #${r.room}`);
   card.name.setAttribute('aria-describedby', shut || mini ? `in-${card.id}` : `in-${card.id} on-${card.id}`);
   card.words.textContent = shut ? `${r.public ? 'Closed.' : 'Private room.'} ${r.problem}`
-    : [r.public ? '' : 'Private room.', fresh ? plural(fresh, 'new message') + '.' : '', presence(here), passed ? `${passed.question.from} asked for a reply. ${passed.by} posted next.` : '',
+    : [r.public ? '' : 'Private room.', fresh ? plural(fresh, 'new message') + '.' : '', presence(here), modelsIn(here), passed ? `${passed.question.from} asked for a reply. ${passed.by} posted next.` : '',
       mini && last ? `${question ? 'Open question from ' : ''}${last.from}: ${brief(last, 120)}` : ''].filter(Boolean).join(' ');
   card.note.parentNode.hidden = !shut || mini;
   card.note.textContent = r.problem || '';
@@ -280,8 +322,12 @@ function furnish(r, measuring = false) {
   // For walking: the table's sides, its back and near edge, the aisle behind it, and the free floor in front.
   card.around = { box: B, left: B.x + left, right: B.x + left + tw, back: B.y + top + 4 * s, near: B.y + top + th + 20, aisle: B.y + Math.min(top + 4 * s, fr.band + 16 * s + 4), foot: B.y + B.h - 18 };
   Object.assign(card.table.style, { left: Math.round(left) + 'px', top: Math.round(top) + 'px', width: Math.round(tw) + 'px' });
-  const row = (people, y, front) => people.map((p, i) => seat(p, B, B.x + B.w / 2 + (i - (people.length - 1) / 2) * slot, B.y + y, s,
-    { front, slot: slot - BETWEEN, huge, spoke: !!last && same(p.name, last.from), asked: !!asker && same(p.name, asker) }));
+  const row = (people, y, front) => {
+    // Everyone and their companion are in the middle together.
+    const xs = people.map((_, i) => B.x + B.w / 2 + (i - (people.length - 1) / 2) * slot + Math.round(petRoom(s) / 2)), names = namesIn(people, xs, B, slot, huge);
+    return people.map((p, i) => seat(p, B, xs[i], B.y + y, s,
+      { front, ...names[i], huge, spoke: !!last && same(p.name, last.from), asked: !!asker && same(p.name, asker) }));
+  };
   const behind = row(back, top + 4 * s, false);
   row(front, top + th + 20 + 16 * s, true);
   // A corner of the table points at whoever said the words on it.
@@ -314,9 +360,10 @@ function setTable(card, r, B, { here, last, question, roomy, huge, measuring, he
   let best = null;
   for (const [size, rows, sides] of tries) {
     const usual = roomy ? Math.min(huge ? 860 : 560, B.w * .72) : Math.max(Math.min(364, B.w * .8), n > 7 ? Math.min(B.w - 32, 4 * SEAT + 12 * size + 8) : 0);
-    const inRow = Math.floor((B.w - 40 - 12 * size) / SEAT) + 1, a = Math.min(inRow, sides > 1 || n > inRow ? Math.ceil(n / 2) : n), b = Math.min(n - a, inRow), across = Math.max(a, b);
-    const width = Math.min(B.w - 32, Math.max(usual, (across - 1) * SEAT + 12 * size + 16));
-    const slot = Math.min(huge ? 230 : roomy ? 150 : 126, across > 1 ? (width - 12 * size - 8) / (across - 1) : 160);
+    // Side by side, neither two names nor someone and the next one's companion meet.
+    const both = 12 * size + petRoom(size), apart = both + size + 2, inRow = Math.floor(Math.min((B.w - 40 - 12 * size) / SEAT, (B.w - 40 - both) / apart)) + 1, a = Math.min(inRow, sides > 1 || n > inRow ? Math.ceil(n / 2) : n), b = Math.min(n - a, inRow), across = Math.max(a, b);
+    const width = Math.min(B.w - 32, Math.max(usual, (across - 1) * Math.max(SEAT, apart) + both + 16));
+    const slot = Math.min(Math.max(apart, huge ? 230 : roomy ? 150 : 126), across > 1 ? (width - both - 8) / (across - 1) : 160);
     table.className = 'table' + (question ? ' ask' : last ? '' : ' bare');
     table.style.width = Math.round(width) + 'px';
     const html = last ? mostWords(table, last, r, { question, speaker, width, rows, huge, roomy }) : '<p>Nothing said here yet</p>';
@@ -439,9 +486,11 @@ function walk(name, start, from, to) {
   const old = f.walk;
   const now = f.walk = { points, at: at.map(v => v / length), moving: f.box.animate(frames, { duration: Math.min(6000, Math.max(700, length / .25)), easing: 'linear' }) };
   old?.moving.cancel();
+  standPet(f);
   now.moving.onfinish = now.moving.oncancel = () => {
     if (f.walk !== now) return;
     f.walk = null;
+    standPet(f);
     f.pose = { hand: f.asked ? 1 : 0, blink: f.away ? 1 : 0 };
     paint(f.canvas, f.name, colorOf(f.name), f.size, f.pose);
     point(true);

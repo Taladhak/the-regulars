@@ -78,6 +78,7 @@ function setFlag(flag, e) {
 function fill() {
   const r = roomNamed(view.open), all = saidIn(view.open), l = listedNow(), ids = new Set(l.map(e => e.id));
   for (const el of messageEls()) if (!ids.has(el.dataset.id)) el.remove();
+  if (talk.lastElementChild?.matches('.since')) talk.lastElementChild.remove();   // what it stood above is gone
   let at = null;   // the message after the one being placed
   for (let i = l.length - 1; i >= 0; i--) {
     const old = elFor(l[i].id), el = old || message(l[i]);
